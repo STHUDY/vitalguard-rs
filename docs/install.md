@@ -8,12 +8,19 @@
 
 | 格式 | 文件示例 | 适用系统 | 安装方式 |
 |---|---|---|---|
-| Arch / pacman | `vitalguard-rs-0.1.0-1-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
-| Debian / apt | `vitalguard-rs_0.1.0-1_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
-| RPM / yum / dnf | `vitalguard-rs-0.1.0-1.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
-| 普通二进制 | `vitalguard-rs-0.1.0-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
+| Arch / pacman | `vitalguard-rs-0.1.1-1-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
+| Debian / apt | `vitalguard-rs_0.1.1-1_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
+| RPM / yum / dnf | `vitalguard-rs-0.1.1-1.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
+| 普通二进制 | `vitalguard-rs-0.1.1-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
 
-安装包都不会自动启用系统服务；需要手动执行 `sudo systemctl enable --now vitalguard-rs`。
+系统安装包（Arch / deb / rpm）在安装或升级完成时会自动执行 `systemctl enable vitalguard-rs.service`，将服务设为开机自启（仅在 systemd 正在运行时执行；chroot/容器中会自动跳过）。**自动 enable 不会立即启动服务**，安装后仍需手动启动：
+
+```bash
+sudo systemctl start vitalguard-rs
+systemctl status vitalguard-rs
+```
+
+卸载时包管理器脚本会停止并 disable 服务（Arch 的 `pre_remove`、deb 的 `prerm`、rpm 的 `%preun`）。
 
 ## 2. 安装后创建的文件
 
@@ -96,7 +103,7 @@ sudo dnf remove vitalguard-rs
 说明：
 
 - `apt purge` 会同时删除 `conffiles` 中登记的 `/etc/vitalguard-rs/*.toml`；`pacman -Rns` 与 `dnf remove` 对修改过的配置文件可能保留 `.pacsave` / `.rpmsave` / `.rpmnew` 备份，需要继续执行 3.3 清理；
-- 普通二进制版本没有包管理器记录，直接删除解压目录与裸二进制文件即可，例如 `rm -rf vitalguard-rs-0.1.0-linux-x86_64 vitalguard-rs-0.1.0-linux-x86_64.tar.gz`。
+- 普通二进制版本没有包管理器记录，直接删除解压目录与裸二进制文件即可，例如 `rm -rf vitalguard-rs-0.1.1-linux-x86_64 vitalguard-rs-0.1.1-linux-x86_64.tar.gz`。
 
 ### 3.3 清理所有残留文件
 

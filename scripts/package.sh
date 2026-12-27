@@ -249,6 +249,37 @@ build_arch() {
     cp "$STAGE/README.md" "$work/README.md"
     cp "$STAGE/LICENSE" "$work/LICENSE"
 
+    cat >"$work/vitalguard-rs.install" <<'EOF'
+post_install() {
+    _vitalguard_enable
+}
+
+post_upgrade() {
+    _vitalguard_enable
+}
+
+pre_remove() {
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now vitalguard-rs.service >/dev/null 2>&1 || true
+    fi
+}
+
+post_remove() {
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+
+_vitalguard_enable() {
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl enable vitalguard-rs.service >/dev/null 2>&1; then
+            echo "Enabled vitalguard-rs.service (start it with: systemctl start vitalguard-rs)"
+        fi
+    fi
+}
+EOF
+
     local sources=(
         vitalguard-rs vitalguard-rs.service 10-system.toml 20-desktop.toml
         en.toml zh-CN.toml README.md LICENSE
@@ -279,6 +310,7 @@ arch=('$ARCH_ARCH')
 license=('Apache-2.0')
 depends=('glibc' 'gcc-libs')
 backup=('etc/vitalguard-rs/10-system.toml' 'etc/vitalguard-rs/20-desktop.toml')
+install='vitalguard-rs.install'
 options=('strip' '!debug')
 source=($quoted_sources)
 sha256sums=($quoted_sums)
@@ -355,9 +387,23 @@ EOF
 set -e
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl enable vitalguard-rs.service >/dev/null 2>&1; then
+        echo "Enabled vitalguard-rs.service (start it with: systemctl start vitalguard-rs)"
+    fi
 fi
+exit 0
 EOF
     chmod 0755 "$tree/DEBIAN/postinst"
+
+    cat >"$tree/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now vitalguard-rs.service >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+    chmod 0755 "$tree/DEBIAN/prerm"
 
     cat >"$tree/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
@@ -365,6 +411,7 @@ set -e
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
+exit 0
 EOF
     chmod 0755 "$tree/DEBIAN/postrm"
 
@@ -385,9 +432,10 @@ EOF
         local control_dir="$WORK/deb/control"
         mkdir -p "$control_dir"
         cp "$tree/DEBIAN/control" "$tree/DEBIAN/conffiles" \
-            "$tree/DEBIAN/postinst" "$tree/DEBIAN/postrm" "$tree/DEBIAN/md5sums" "$control_dir/"
+            "$tree/DEBIAN/postinst" "$tree/DEBIAN/prerm" "$tree/DEBIAN/postrm" \
+            "$tree/DEBIAN/md5sums" "$control_dir/"
         chmod 0644 "$control_dir/control" "$control_dir/conffiles" "$control_dir/md5sums"
-        chmod 0755 "$control_dir/postinst" "$control_dir/postrm"
+        chmod 0755 "$control_dir/postinst" "$control_dir/prerm" "$control_dir/postrm"
         echo "2.0" >"$WORK/deb/debian-binary"
         tar -C "$control_dir" --owner=0 --group=0 --numeric-owner -czf "$WORK/deb/control.tar.gz" .
         tar -C "$tree" --owner=0 --group=0 --numeric-owner --exclude=./DEBIAN -czf "$WORK/deb/data.tar.gz" .
@@ -464,6 +512,24 @@ install -m0644 "${STAGE}"/docs/*.md "%{buildroot}/usr/share/doc/vitalguard-rs/do
 %dir /usr/share/doc/vitalguard-rs/docs
 ${rpm_doc_files}%dir /usr/share/licenses/vitalguard-rs
 /usr/share/licenses/vitalguard-rs/LICENSE
+
+%post
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+    if systemctl enable vitalguard-rs.service >/dev/null 2>&1; then
+        echo "Enabled vitalguard-rs.service (start it with: systemctl start vitalguard-rs)"
+    fi
+fi
+
+%preun
+if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now vitalguard-rs.service >/dev/null 2>&1 || :
+fi
+
+%postun
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+fi
 EOF
 
     rpmbuild -bb --quiet \

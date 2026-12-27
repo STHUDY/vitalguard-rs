@@ -159,6 +159,20 @@ impl SurvivalPolicy {
         now: Instant,
         cores: usize,
     ) -> SurvivalStep {
+        self.step_with_protected(snapshot, cfg, now, cores, &[])
+    }
+
+    /// Like [`step`], but also treats `extra_protected` cgroups (for example
+    /// classifier-derived critical-process cgroups) as protected and never
+    /// selects them as offenders.
+    pub fn step_with_protected(
+        &mut self,
+        snapshot: &Snapshot,
+        cfg: &SurvivalConfig,
+        now: Instant,
+        cores: usize,
+        extra_protected: &[CgroupPath],
+    ) -> SurvivalStep {
         match self.state {
             SurvivalState::Idle => {
                 let rearm = self
@@ -176,7 +190,13 @@ impl SurvivalPolicy {
                 } else {
                     self.high_count = self.high_count.saturating_add(1);
                     if self.high_count >= cfg.trigger_samples {
-                        let offenders = select_offenders(snapshot, cfg, cores, memory_pressure);
+                        let offenders = select_offenders(
+                            snapshot,
+                            cfg,
+                            cores,
+                            memory_pressure,
+                            extra_protected,
+                        );
                         if offenders.is_empty() {
                             // Pressure exists but nothing safe to cap (e.g. baseline
                             // headroom is low with no heavy cgroup): do not engage
@@ -188,9 +208,14 @@ impl SurvivalPolicy {
                         self.active_since = Some(now);
                         self.high_count = 0;
                         self.low_count = 0;
-                        self.protection = build_protection(cfg);
-                        self.protected_limits =
-                            select_protected_limits(snapshot, cfg, cores, memory_pressure);
+                        self.protection = build_protection(cfg, extra_protected);
+                        self.protected_limits = select_protected_limits(
+                            snapshot,
+                            cfg,
+                            cores,
+                            memory_pressure,
+                            extra_protected,
+                        );
                         self.offenders = offenders;
                         Self::step_result(self, true, false, reasons)
                     } else {
@@ -202,7 +227,7 @@ impl SurvivalPolicy {
                 // Global memory/IO PSI can stay inflated by tasks throttled by
                 // the limits we applied; use MemAvailable headroom + CPU PSI
                 // for release decisions (memory PSI is only an idle fallback).
-                let (reasons, _) = pressure_reasons(snapshot, cfg);
+                let (reasons, memory_pressure) = pressure_reasons(snapshot, cfg);
                 if reasons.is_empty() {
                     self.low_count = self.low_count.saturating_add(1);
                     self.high_count = 0;
@@ -223,6 +248,18 @@ impl SurvivalPolicy {
                 } else {
                     self.high_count = self.high_count.saturating_add(1);
                     self.low_count = 0;
+                    // Re-evaluate targets while pressure persists so a new heavy
+                    // cgroup replaces an old offender that has gone idle.
+                    self.protection = build_protection(cfg, extra_protected);
+                    self.protected_limits = select_protected_limits(
+                        snapshot,
+                        cfg,
+                        cores,
+                        memory_pressure,
+                        extra_protected,
+                    );
+                    self.offenders =
+                        select_offenders(snapshot, cfg, cores, memory_pressure, extra_protected);
                 }
                 Self::step_result(self, false, false, reasons)
             }
@@ -294,18 +331,41 @@ fn pressure_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> (Vec<String>, 
     (reasons, memory_triggered)
 }
 
-/// 根据 `protected_cgroups` 配置生成保护规格（去重；不判断 cgroup 是否存在，由执行器跳过缺失项）。
-fn build_protection(cfg: &SurvivalConfig) -> Vec<ProtectionSpec> {
+/// 根据 `protected_cgroups` 配置与分类器额外保护 cgroup 生成保护规格
+/// （去重；不判断 cgroup 是否存在，由执行器跳过缺失项）。
+fn build_protection(cfg: &SurvivalConfig, extra_protected: &[CgroupPath]) -> Vec<ProtectionSpec> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for raw in &cfg.protected_cgroups {
-        let path = CgroupPath::new(raw.as_str());
+    let configured = cfg
+        .protected_cgroups
+        .iter()
+        .map(|raw| CgroupPath::new(raw.as_str()));
+    for path in configured.chain(extra_protected.iter().cloned()) {
         if seen.insert(path.clone()) {
             out.push(ProtectionSpec {
                 cgroup: path,
                 cpu_weight: cfg.critical_cpu_weight,
                 memory_low_bytes: cfg.critical_memory_low_bytes,
             });
+        }
+    }
+    out
+}
+
+/// Effective protected prefix set: configured `[survival].protected_cgroups`
+/// plus classifier-derived protected cgroups (critical processes and their
+/// ancestor closure present in the snapshot).
+fn protected_prefixes(cfg: &SurvivalConfig, extra_protected: &[CgroupPath]) -> Vec<CgroupPath> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for path in cfg
+        .protected_cgroups
+        .iter()
+        .map(|raw| CgroupPath::new(raw.as_str()))
+        .chain(extra_protected.iter().cloned())
+    {
+        if seen.insert(path.clone()) {
+            out.push(path);
         }
     }
     out
@@ -319,12 +379,9 @@ fn select_protected_limits(
     cfg: &SurvivalConfig,
     cores: usize,
     memory_triggered: bool,
+    extra_protected: &[CgroupPath],
 ) -> Vec<ProtectedLimitSpec> {
-    let protected: Vec<CgroupPath> = cfg
-        .protected_cgroups
-        .iter()
-        .map(|p| CgroupPath::new(p.as_str()))
-        .collect();
+    let protected = protected_prefixes(cfg, extra_protected);
     if protected.is_empty() {
         return Vec::new();
     }
@@ -410,12 +467,9 @@ fn select_offenders(
     cfg: &SurvivalConfig,
     cores: usize,
     memory_triggered: bool,
+    extra_protected: &[CgroupPath],
 ) -> Vec<OffenderSpec> {
-    let protected: Vec<CgroupPath> = cfg
-        .protected_cgroups
-        .iter()
-        .map(|p| CgroupPath::new(p.as_str()))
-        .collect();
+    let protected = protected_prefixes(cfg, extra_protected);
     let excluded: Vec<CgroupPath> = cfg
         .exclude_cgroups
         .iter()
@@ -562,6 +616,15 @@ struct JournalEntry {
 struct SubtreeEntry {
     cgroup: String,
     original: String,
+    /// Controllers explicitly added by us (empty for legacy journals).
+    #[serde(default)]
+    added: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SubtreeRecord {
+    original: String,
+    added: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -576,7 +639,9 @@ struct JournalFile {
 pub struct SurvivalActuator {
     journal_path: PathBuf,
     entries: BTreeMap<(String, String), JournalEntry>,
-    subtree: BTreeMap<String, String>,
+    subtree: BTreeMap<String, SubtreeRecord>,
+    /// If recovery failed, do not let Drop/persist delete the damaged journal.
+    protect_journal: bool,
 }
 
 impl SurvivalActuator {
@@ -585,6 +650,7 @@ impl SurvivalActuator {
             journal_path: state_dir.join("survival-journal.json"),
             entries: BTreeMap::new(),
             subtree: BTreeMap::new(),
+            protect_journal: false,
         }
     }
 
@@ -598,23 +664,50 @@ impl SurvivalActuator {
     }
 
     /// Restore any limits left by a previous crashed daemon.
+    ///
+    /// A corrupt or unreadable journal is copied to `<journal>.corrupt` and
+    /// returned as an error; the caller must not continue writing cgroupfs
+    /// changes on top of unknown pending state.
     pub fn recover(&mut self) -> io::Result<()> {
         if !self.journal_path.exists() {
             return Ok(());
         }
-        let text = fs::read_to_string(&self.journal_path)?;
-        let journal: JournalFile = serde_json::from_str(&text).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corrupt {}: {e}", self.journal_path.display()),
-            )
-        })?;
+        let text = match fs::read_to_string(&self.journal_path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.preserve_corrupt_journal();
+                self.protect_journal = true;
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("failed to read {}: {e}", self.journal_path.display()),
+                ));
+            }
+        };
+        let journal: JournalFile = match serde_json::from_str(&text) {
+            Ok(journal) => journal,
+            Err(e) => {
+                self.preserve_corrupt_journal();
+                self.protect_journal = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt {}: {e}", self.journal_path.display()),
+                ));
+            }
+        };
         for entry in journal.entries {
             self.entries
                 .insert((entry.cgroup.clone(), entry.file.clone()), entry);
         }
         for entry in journal.subtree {
-            self.subtree.insert(entry.cgroup, entry.original);
+            let mut added = BTreeSet::new();
+            added.extend(entry.added);
+            self.subtree.insert(
+                entry.cgroup,
+                SubtreeRecord {
+                    original: entry.original,
+                    added,
+                },
+            );
         }
         info!(
             entries = self.entries.len(),
@@ -623,6 +716,15 @@ impl SurvivalActuator {
         );
         self.restore_all();
         Ok(())
+    }
+
+    fn preserve_corrupt_journal(&self) {
+        let backup = self.journal_path.with_extension("json.corrupt");
+        if let Err(e) = fs::copy(&self.journal_path, &backup) {
+            warn!(error = %e, from = %self.journal_path.display(), to = %backup.display(), "failed to preserve corrupt survival journal");
+        } else {
+            warn!(backup = %backup.display(), "preserved corrupt survival journal");
+        }
     }
 
     fn persist(&self) -> io::Result<()> {
@@ -641,9 +743,10 @@ impl SurvivalActuator {
             subtree: self
                 .subtree
                 .iter()
-                .map(|(cgroup, original)| SubtreeEntry {
+                .map(|(cgroup, record)| SubtreeEntry {
                     cgroup: cgroup.clone(),
-                    original: original.clone(),
+                    original: record.original.clone(),
+                    added: record.added.iter().cloned().collect(),
                 })
                 .collect(),
         };
@@ -655,7 +758,8 @@ impl SurvivalActuator {
         Ok(())
     }
 
-    /// Apply protections and offender caps for an Active step.
+    /// Apply protections and offender caps for an Active step, restoring any
+    /// earlier Active targets that are no longer in the desired set.
     pub fn apply(&mut self, step: &SurvivalStep, devices: &[DeviceRef]) {
         for spec in &step.protection {
             self.apply_protection(spec);
@@ -666,8 +770,48 @@ impl SurvivalActuator {
         for offender in &step.offenders {
             self.apply_offender(offender, devices);
         }
+        let desired = desired_entry_keys(step, devices);
+        self.restore_removed_entries(&desired);
         if let Err(e) = self.persist() {
             warn!(error = %e, "failed to persist survival journal");
+        }
+    }
+
+    /// Restore journaled files that are no longer desired in the Active step
+    /// (for example an offender that went idle while pressure persists).
+    fn restore_removed_entries(&mut self, desired: &BTreeSet<(String, String)>) {
+        let stale: Vec<(String, String)> = self
+            .entries
+            .keys()
+            .filter(|key| !desired.contains(*key))
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(entry) = self.entries.get(&key).cloned()
+                && self.restore_entry(&entry)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Restore one journaled cgroup file. Returns true when the entry can be
+    /// removed from the journal (including when the cgroup no longer exists).
+    fn restore_entry(&mut self, entry: &JournalEntry) -> bool {
+        let path = cg_path(&entry.cgroup).join(&entry.file);
+        if !path.exists() {
+            return true;
+        }
+        let restore_value = build_io_restore(entry);
+        if restore_value.trim().is_empty() {
+            return true;
+        }
+        match fs::write(&path, format!("{}\n", restore_value.trim())) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(cgroup = entry.cgroup, file = entry.file, error = %e, "failed to restore cgroup file");
+                false
+            }
         }
     }
 
@@ -694,8 +838,12 @@ impl SurvivalActuator {
             }
             Err(e) => debug!(cgroup = cg, error = %e, "cpu.weight not readable; skipped"),
         }
-        // memory.low: raise only.
+        // memory.low: raise only. Make sure the memory controller is enabled
+        // along the ancestor chain, otherwise memory.low silently does not exist.
         if spec.memory_low_bytes > 0 {
+            if let Err(e) = self.ensure_controller(cg, "memory") {
+                debug!(cgroup = cg, error = %e, "memory controller unavailable for protection");
+            }
             match read_cg_file(cg, "memory.low") {
                 Ok(original) => {
                     let orig_val = original.trim().parse::<u64>().unwrap_or(0);
@@ -925,7 +1073,19 @@ impl SurvivalActuator {
             let subtree = fs::read_to_string(dir.join("cgroup.subtree_control"))?;
             if !has_token(&subtree, controller) {
                 if !self.subtree.contains_key(anc) {
-                    self.subtree.insert(anc.clone(), subtree.clone());
+                    self.subtree.insert(
+                        anc.clone(),
+                        SubtreeRecord {
+                            original: subtree.clone(),
+                            added: BTreeSet::new(),
+                        },
+                    );
+                }
+                let mut newly_recorded = false;
+                if let Some(record) = self.subtree.get_mut(anc) {
+                    newly_recorded = record.added.insert(controller.to_string());
+                }
+                if newly_recorded {
                     self.persist()?;
                 }
                 if let Err(e) = fs::write(
@@ -969,53 +1129,45 @@ impl SurvivalActuator {
             let Some(entry) = self.entries.get(&key).cloned() else {
                 continue;
             };
-            let path = cg_path(&entry.cgroup).join(&entry.file);
-            if !path.exists() {
+            if self.restore_entry(&entry) {
                 self.entries.remove(&key);
-                continue;
-            }
-            let restore_value = if entry.file == "io.max" && entry.original.trim().is_empty() {
-                entry
-                    .devices
-                    .iter()
-                    .map(|dev| format!("{dev} rbps=max wbps=max riops=max wiops=max"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                entry.original.clone()
-            };
-            let result = if restore_value.trim().is_empty() {
-                Ok(())
-            } else {
-                fs::write(&path, format!("{}\n", restore_value.trim()))
-            };
-            match result {
-                Ok(()) => {
-                    self.entries.remove(&key);
-                }
-                Err(e) => {
-                    warn!(cgroup = entry.cgroup, file = entry.file, error = %e, "failed to restore cgroup file");
-                }
             }
         }
 
-        // Restore subtree_control deepest-first: remove controllers that we added.
+        // Restore subtree_control deepest-first: remove only controllers that
+        // we explicitly added (never controllers enabled by systemd/others).
         let mut subtree_keys: Vec<String> = self.subtree.keys().cloned().collect();
         subtree_keys.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
         for anc in subtree_keys {
-            let Some(original) = self.subtree.get(&anc).cloned() else {
+            let Some(record) = self.subtree.get(&anc).cloned() else {
                 continue;
             };
             let dir = cg_path(&anc);
-            let current =
-                fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap_or_default();
-            let original_tokens: BTreeSet<&str> = original.split_whitespace().collect();
-            let to_remove: Vec<String> = current
-                .split_whitespace()
-                .filter(|tok| !original_tokens.contains(tok))
-                .map(ToOwned::to_owned)
-                .collect();
-            let mut failed = false;
+            let current = match fs::read_to_string(dir.join("cgroup.subtree_control")) {
+                Ok(current) => current,
+                Err(e) => {
+                    warn!(cgroup = anc, error = %e, "failed to read cgroup.subtree_control; keeping journal entry");
+                    continue;
+                }
+            };
+            let original_tokens: BTreeSet<&str> = record.original.split_whitespace().collect();
+            let current_tokens: BTreeSet<&str> = current.split_whitespace().collect();
+            let to_remove: Vec<String> = if record.added.is_empty() {
+                // Legacy journal without explicit added-controller list.
+                current_tokens
+                    .iter()
+                    .filter(|tok| !original_tokens.contains(*tok))
+                    .map(|tok| (*tok).to_string())
+                    .collect()
+            } else {
+                record
+                    .added
+                    .iter()
+                    .filter(|ctrl| current_tokens.contains(ctrl.as_str()))
+                    .cloned()
+                    .collect()
+            };
+            let mut failed_controllers = BTreeSet::new();
             for ctrl in to_remove {
                 // Removing a controller can transiently return EBUSY while
                 // descendant css's are still being offlined; retry briefly
@@ -1040,11 +1192,13 @@ impl SurvivalActuator {
                     if let Some(e) = last_err {
                         warn!(cgroup = anc, controller = ctrl, error = %e, "failed to remove controller from subtree_control");
                     }
-                    failed = true;
+                    failed_controllers.insert(ctrl);
                 }
             }
-            if !failed {
+            if failed_controllers.is_empty() {
                 self.subtree.remove(&anc);
+            } else if let Some(record) = self.subtree.get_mut(&anc) {
+                record.added = failed_controllers;
             }
         }
 
@@ -1057,7 +1211,9 @@ impl SurvivalActuator {
 /// 执行器析构时尽力还原，作为退出路径的兜底（正常运行路径会显式 restore_all）。
 impl Drop for SurvivalActuator {
     fn drop(&mut self) {
-        self.restore_all();
+        if !self.protect_journal {
+            self.restore_all();
+        }
     }
 }
 
@@ -1124,8 +1280,76 @@ fn cap_memory_value(original: &str, desired: u64) -> Option<String> {
     Some(desired.to_string())
 }
 
-/// Build new `io.max` content: preserve unrelated device lines, set caps for
-/// managed devices.
+/// Compute the cgroup control files that should remain journaled for `step`.
+fn desired_entry_keys(step: &SurvivalStep, devices: &[DeviceRef]) -> BTreeSet<(String, String)> {
+    let mut keys = BTreeSet::new();
+    let mut add = |cgroup: &str, file: &str| {
+        keys.insert((cgroup.to_string(), file.to_string()));
+    };
+    for spec in &step.protection {
+        add(spec.cgroup.as_str(), "cpu.weight");
+        if spec.memory_low_bytes > 0 {
+            add(spec.cgroup.as_str(), "memory.low");
+        }
+    }
+    for limit in &step.protected_limits {
+        if limit.cpu_max.is_some() {
+            add(limit.cgroup.as_str(), "cpu.max");
+        }
+        if limit.memory_high_bytes.is_some() {
+            add(limit.cgroup.as_str(), "memory.high");
+        }
+        if limit.memory_max_bytes.is_some() {
+            add(limit.cgroup.as_str(), "memory.max");
+        }
+        if limit.io.is_some() && !devices.is_empty() {
+            add(limit.cgroup.as_str(), "io.max");
+        }
+    }
+    for offender in &step.offenders {
+        add(offender.cgroup.as_str(), "cpu.max");
+        add(offender.cgroup.as_str(), "memory.high");
+        if offender.memory_max_bytes.is_some() {
+            add(offender.cgroup.as_str(), "memory.max");
+        }
+        if offender.io.is_some() && !devices.is_empty() {
+            add(offender.cgroup.as_str(), "io.max");
+        }
+    }
+    keys
+}
+
+/// Build the content written back to restore a journaled file.
+///
+/// `io.max` updates are per-device: writing only the original device lines
+/// leaves limits on managed devices that were not present in the original
+/// file. Reset all added devices first, then write the original lines back.
+fn build_io_restore(entry: &JournalEntry) -> String {
+    if entry.file != "io.max" {
+        return entry.original.clone();
+    }
+    let original = entry.original.trim();
+    let original_devices: BTreeSet<&str> = original
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    for dev in &entry.devices {
+        if !original_devices.contains(dev.as_str()) {
+            lines.push(format!("{dev} rbps=max wbps=max riops=max wiops=max"));
+        }
+    }
+    for line in original.lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// Build new `io.max` content: preserve unrelated device lines, and for each
+/// managed device keep the stricter of existing limits and the desired caps.
 fn build_io_max(original: &str, devices: &[DeviceRef], io: &IoLimitSpec) -> String {
     let mut lines: BTreeMap<String, String> = BTreeMap::new();
     for line in original.lines() {
@@ -1139,11 +1363,19 @@ fn build_io_max(original: &str, devices: &[DeviceRef], io: &IoLimitSpec) -> Stri
     }
     for dev in devices {
         let id = dev.id.to_string();
+        let existing = lines.get(&id).map(String::as_str).unwrap_or("");
+        let (rbps, wbps, riops, wiops) = parse_io_max_line(existing);
+        let pick = |existing: Option<u64>, desired: u64| -> u64 {
+            existing.map_or(desired, |v| v.min(desired))
+        };
         lines.insert(
             id.clone(),
             format!(
                 "{id} rbps={} wbps={} riops={} wiops={}",
-                io.read_bps, io.write_bps, io.read_iops, io.write_iops
+                pick(rbps, io.read_bps),
+                pick(wbps, io.write_bps),
+                pick(riops, io.read_iops),
+                pick(wiops, io.write_iops)
             ),
         );
     }
@@ -1152,6 +1384,28 @@ fn build_io_max(original: &str, devices: &[DeviceRef], io: &IoLimitSpec) -> Stri
     }
     let out: Vec<String> = lines.into_values().collect();
     out.join("\n")
+}
+
+/// Parse `rbps/wbps/riops/wiops` from an `io.max` line; `max`/missing -> None.
+fn parse_io_max_line(line: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut rbps = None;
+    let mut wbps = None;
+    let mut riops = None;
+    let mut wiops = None;
+    for token in line.split_whitespace().skip(1) {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let parsed = value.parse::<u64>().ok();
+        match key {
+            "rbps" => rbps = parsed,
+            "wbps" => wbps = parsed,
+            "riops" => riops = parsed,
+            "wiops" => wiops = parsed,
+            _ => {}
+        }
+    }
+    (rbps, wbps, riops, wiops)
 }
 
 pub fn online_cores() -> usize {
@@ -1639,8 +1893,109 @@ mod tests {
         let original = "8:1 rbps=1 wbps=2 riops=3 wiops=4\n";
         let built = build_io_max(original, &devs, &io);
         assert!(built.contains("254:0 rbps=100 wbps=200 riops=300 wiops=400"));
-        assert!(built.contains("8:1 rbps=100 wbps=200 riops=300 wiops=400"));
+        // Existing stricter limits on 8:1 must be preserved, not loosened.
+        assert!(built.contains("8:1 rbps=1 wbps=2 riops=3 wiops=4"));
         assert_eq!(build_io_max("", &[], &io), "");
+    }
+
+    #[test]
+    fn io_max_restore_resets_devices_missing_from_partial_original() {
+        let entry = JournalEntry {
+            cgroup: "/system.slice/job.service".to_string(),
+            file: "io.max".to_string(),
+            original: "8:1 rbps=1 wbps=2 riops=3 wiops=4\n".to_string(),
+            devices: vec!["254:0".to_string(), "8:1".to_string()],
+        };
+        let restored = build_io_restore(&entry);
+        assert!(
+            restored.contains("254:0 rbps=max wbps=max riops=max wiops=max"),
+            "restore must reset added device: {restored}"
+        );
+        assert!(
+            restored.contains("8:1 rbps=1 wbps=2 riops=3 wiops=4"),
+            "restore must keep original device line: {restored}"
+        );
+        assert_eq!(
+            restored.matches("254:0").count(),
+            1,
+            "original device 8:1 must not be needlessly reset: {restored}"
+        );
+    }
+
+    #[test]
+    fn extra_protected_cgroups_are_not_offenders() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let snap = snapshot(
+            mem(700, 40),
+            vec![
+                cg("/user.slice/u/kwin.scope", 180.0, 1 << 20, 100 << 20),
+                cg("/user.slice/u/compile.scope", 100.0, 10 << 20, 100 << 20),
+            ],
+            1.0,
+        );
+        let protected = [CgroupPath::new("/user.slice/u/kwin.scope")];
+        policy.step(&snap, &cfg, t0, 2);
+        let step = policy.step_with_protected(
+            &snap,
+            &cfg,
+            t0 + std::time::Duration::from_millis(500),
+            2,
+            &protected,
+        );
+        assert!(step.newly_engaged);
+        assert!(
+            step.protection
+                .iter()
+                .any(|p| p.cgroup.as_str() == "/user.slice/u/kwin.scope")
+        );
+        let offenders: Vec<&str> = step.offenders.iter().map(|o| o.cgroup.as_str()).collect();
+        assert!(offenders.contains(&"/user.slice/u/compile.scope"));
+        assert!(
+            !offenders.contains(&"/user.slice/u/kwin.scope"),
+            "classifier-protected cgroup must not be an offender: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn active_state_refreshes_offenders_when_workload_changes() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let first = snapshot(
+            mem(700, 40),
+            vec![cg("/user.slice/u/first.scope", 150.0, 10 << 20, 128 << 20)],
+            1.0,
+        );
+        policy.step(&first, &cfg, t0, 2);
+        let step = policy.step(&first, &cfg, t0 + std::time::Duration::from_millis(500), 2);
+        assert!(step.newly_engaged);
+        assert_eq!(
+            step.offenders[0].cgroup.as_str(),
+            "/user.slice/u/first.scope"
+        );
+
+        let second = snapshot(
+            mem(700, 40),
+            vec![cg("/user.slice/u/second.scope", 150.0, 10 << 20, 128 << 20)],
+            1.0,
+        );
+        let step = policy.step(&second, &cfg, t0 + std::time::Duration::from_secs(1), 2);
+        assert_eq!(step.state, SurvivalState::Active);
+        assert!(
+            step.offenders
+                .iter()
+                .any(|o| o.cgroup.as_str() == "/user.slice/u/second.scope"),
+            "new offender should be selected while active"
+        );
+        assert!(
+            !step
+                .offenders
+                .iter()
+                .any(|o| o.cgroup.as_str() == "/user.slice/u/first.scope"),
+            "idle old offender should no longer be in the desired set"
+        );
     }
 
     #[test]

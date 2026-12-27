@@ -17,7 +17,7 @@
 
 ### 2.1 多资源保活（已实现 MVP）
 
-在 CPU、内存或磁盘压力升高时进入保活状态：
+主要依据内存余量与 CPU 压力进入保活状态（磁盘 I/O 作为触发后的限制维度，不使用会被自身限流放大的全局 I/O PSI 作为触发信号）：
 
 - **触发信号**：主要使用 `MemAvailable` 余量与 CPU PSI（`some avg10`），不使用会被自身限流放大的全局 memory/IO PSI；连续多次满足压力且存在可限流对象才进入 Active。
 - **保护关键 cgroup**：对配置的 `protected_cgroups` 提高 `cpu.weight` 与 `memory.low`，让 SSH、登录、桌面合成器等关键服务获得更多调度机会。

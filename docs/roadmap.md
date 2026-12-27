@@ -43,7 +43,7 @@
 **目标**：`sudo vitalguard-rs daemon` 可在真实机器上保护桌面与 SSH 会话，CLI 可查询与控制。
 
 - [ ] `actuator/cgroupfs`：幂等启用 `+io`、保存/写回 `io.max`（`min(静态 ceiling, 动态上限)`）、失败回滚、只读回读校验。
-- [ ] `reconciler` + `state`：期望/实际状态 diff、write-ahead journal（`/run/vitalguard-rs/journal.json`）原子写入、启动恢复、退出恢复、信号处理。
+- [ ] `reconciler` + `state`：期望/实际状态 diff、write-ahead journal（`/run/vitalguard-rs/survival-journal.json`）原子写入、启动恢复、退出恢复、信号处理。
 - [ ] `daemon`：主循环、单实例锁、SIGHUP 重载、`--dry-run` 零副作用。
 - [ ] `ipc`：Unix socket JSON Lines 协议、`status`/`top`/`protect`/`limit`/`pause`/`resume`/`reload`。
 - [ ] `packaging/vitalguard-rs.service`、示例配置、安装说明、README 更新。
@@ -142,7 +142,7 @@
 | 2026-12-27 | 当前架构设计（D1–D9）：纯策略 + 期望状态协调（reconciler）+ Backend 抽象 | 见 architecture.md 第 3 节；dry-run 复用同一协调路径 |
 | 2026-12-27 | 并发模型：单控制线程 actor + IPC 连接线程 + 信号线程，无 async runtime | 状态零锁；CLI 轮询 `top` |
 | 2026-12-27 | M2 仅做 cgroupfs 整组限流；systemd 临时 scope 隔离延后到 M4，`zbus` 仅 M4 引入 | 降低前期风险与依赖 |
-| 2026-12-27 | 运行日志定名 `/run/vitalguard-rs/journal.json`，write-ahead 写入；不引入 `/var/lib` | 崩溃恢复幂等；系统重启后无需持久 |
+| 2026-12-27 | 运行日志定名 `/run/vitalguard-rs/journal.json`（保活模式实现后实际路径为 `/run/vitalguard-rs/survival-journal.json`），write-ahead 写入；不引入 `/var/lib` | 崩溃恢复幂等；系统重启后无需持久 |
 | 2026-12-27 | PID 隔离只用可达的 systemd manager，失败告警跳过；不做特权 helper | 控制复杂度，helper 留作扩展 |
 | 2026-12-27 | 双作用模型：占用上限（ceiling）+ 按优先级 I/O 抢占（严格优先级、工作守恒） | 四级默认类 critical/interactive/normal/bulk（可配置）；争用时低优先级先收紧；每类可选 `ceiling` 硬上限含高优先级；`critical`/受保护类不被争用性收紧 |
 | 2026-12-27 | 优先级抢占由用户态闭环 + `io.max` 实现；`io.latency`、BFQ `io.weight`/`io.prio.class` 为 M4 可选增强 | 目标机器 `kyber` 不识别 ioprio，`io.weight` 仅 BFQ 有效 |

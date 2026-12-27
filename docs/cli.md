@@ -50,7 +50,7 @@ vitalguard-rs [-c <PATH>...] daemon [--foreground] [--dry-run] [--once] [--log-l
 - `--foreground`：前台运行并输出日志到 stderr（systemd 下使用）。不带该参数时可后台化（double-fork 或提示使用 systemd，MVP 可要求始终配合 `--foreground`）。
 - `--dry-run`：完整运行采集 → 分类 → 策略，仅记录"将执行"的动作，不写 cgroup、不调 systemd、不写状态文件。普通用户可运行（采集 `/proc/<pid>/io` 自己/其他用户的进程可能受 ptrace 限制，读取失败即跳过）。
 - 启动自检失败（真实模式缺 root、无 cgroup2、无 PSI、无 `io` 控制器）时退出并打印修复提示。
-- 信号：`SIGTERM`/`SIGINT` 优雅退出并还原；`SIGHUP` 重载配置；`SIGUSR1`（可选）转储当前诊断信息到日志。
+- 信号：`SIGTERM`/`SIGINT` 优雅退出并还原（已实现）；`SIGHUP` 配置重载与 `SIGUSR1` 诊断转储规划中，当前未注册，因此 systemd unit 暂不配置 `ExecReload`。
 
 ### 1.2 `status`
 
@@ -93,7 +93,7 @@ vitalguard-rs top [--interval 1] [--once] [--sort read|write|total] [--json]
 - systemd manager D-Bus 是否可达；user manager bus（`/run/user/<uid>/bus`）是否可达；
 - I/O 调度器（信息展示，不作为错误）；
 - 配置文件是否存在/可解析；
-- journal 文件（`/run/vitalguard-rs/journal.json`）中是否存在上次残留的未恢复限制。
+- journal 文件（`/run/vitalguard-rs/survival-journal.json`）或其损坏备份（`survival-journal.json.corrupt`）是否存在上次残留的未恢复限制。
 
 ### 1.5 手动控制命令
 
@@ -146,7 +146,7 @@ sudo vitalguard-rs -c config/10-system.toml config/20-desktop.toml daemon --fore
 log_level = "info"                 # error | warn | info | debug | trace
 language = "auto"                  # auto（按 LC_ALL/LC_MESSAGES/LANG 检测）| en | zh-CN
 socket = "/run/vitalguard-rs.sock"
-state_dir = "/run/vitalguard-rs"      # 存放 journal.json 与 daemon.lock
+state_dir = "/run/vitalguard-rs"      # 存放 survival-journal.json（以及规划中的 daemon.lock）
 dry_run = false
 
 [monitor]
@@ -357,7 +357,6 @@ ConditionPathExists=/sys/fs/cgroup/cgroup.controllers
 [Service]
 Type=simple
 ExecStart=/usr/bin/vitalguard-rs -c /etc/vitalguard-rs/10-system.toml /etc/vitalguard-rs/20-desktop.toml daemon --foreground
-ExecReload=/bin/kill -SIGHUP $MAINPID
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=10

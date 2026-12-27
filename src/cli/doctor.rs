@@ -301,14 +301,32 @@ fn check_schedulers(ids: &[crate::core::model::DeviceId]) -> Vec<CheckResult> {
     out
 }
 
-/// 检查 `/run/vitalguard-rs/journal.json` 是否有残留限制（提示人工处理）。
+/// 检查实际保活 journal（`survival-journal.json`）及损坏备份/旧版残留。
 fn check_journal(cfg: &Config) -> CheckResult {
-    let path = cfg.general.state_dir.join("journal.json");
+    let state_dir = &cfg.general.state_dir;
+    let path = state_dir.join("survival-journal.json");
+    let corrupt = state_dir.join("survival-journal.json.corrupt");
+    let legacy = state_dir.join("journal.json");
     if path.exists() {
         CheckResult::warn(
             "journal",
-            format!("residual journal found at {}", path.display()),
-            "M0 does not recover limits yet; inspect the file and cgroup io.max manually (automatic recovery lands in M2)",
+            format!("residual survival journal found at {}", path.display()),
+            "the daemon restores journaled limits on next real-mode start; inspect the file and cgroup control files manually if recovery is not possible",
+        )
+    } else if corrupt.exists() {
+        CheckResult::warn(
+            "journal",
+            format!(
+                "corrupt survival journal backup found at {}",
+                corrupt.display()
+            ),
+            "inspect/remove the backup after manually restoring any pending cgroup limits; real-mode daemon refuses to run while the original corrupt journal exists",
+        )
+    } else if legacy.exists() {
+        CheckResult::warn(
+            "journal",
+            format!("legacy journal found at {}", legacy.display()),
+            "from an older version; inspect and remove it after checking cgroup limits manually",
         )
     } else {
         CheckResult::ok(

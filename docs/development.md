@@ -134,7 +134,7 @@ busctl introspect org.freedesktop.systemd1 /org/freedesktop/systemd1 | grep -E '
 | 写入失败 | 检查 errno（EACCES/ENOENT/EBUSY）、`cgroup.subtree_control` 各层是否含 `io`、目标 cgroup 是否仍存在 |
 | 限制未生效 | 确认设备号正确、调度器/内核配置、是否写到了叶子 cgroup、`cat io.max` 回读 |
 | PID 迁移异常 | `busctl --user tree org.freedesktop.systemd1`、`systemctl --user status <scope>`、`systemd-cgls` |
-| journal 残留 | `vitalguard-rs doctor`、手工检查 `/run/vitalguard-rs/journal.json` 与对应 cgroup 的 `io.max` |
+| journal 残留 | `vitalguard-rs doctor`、手工检查 `/run/vitalguard-rs/survival-journal.json`（损坏备份 `.json.corrupt`）与对应 cgroup 的 `io.max` |
 
 常用命令：
 

@@ -386,11 +386,7 @@ impl Config {
                 &s.exclude_cgroups
             };
             for path in list {
-                if !path.starts_with('/') {
-                    return Err(format!(
-                        "survival.{list_name} entry `{path}` must be an absolute cgroup path"
-                    ));
-                }
+                validate_cgroup_path(&format!("survival.{list_name} entry"), path)?;
             }
         }
         Ok(())
@@ -450,11 +446,7 @@ impl Config {
             }
         }
         for path in &self.protection.protected_cgroups {
-            if !path.starts_with('/') {
-                return Err(format!(
-                    "protection.protected_cgroups entry `{path}` must be an absolute cgroup path"
-                ));
-            }
+            validate_cgroup_path("protection.protected_cgroups entry", path)?;
         }
         Ok(())
     }
@@ -517,12 +509,8 @@ impl Config {
                     return Err(format!("{ctx}.exe entry `{exe}` must be an absolute path"));
                 }
             }
-            if let Some(prefix) = &rule.cgroup_prefix
-                && !prefix.starts_with('/')
-            {
-                return Err(format!(
-                    "{ctx}.cgroup_prefix `{prefix}` must be an absolute cgroup path"
-                ));
+            if let Some(prefix) = &rule.cgroup_prefix {
+                validate_cgroup_path(&format!("{ctx}.cgroup_prefix"), prefix)?;
             }
         }
         Ok(())
@@ -641,6 +629,27 @@ fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
             *base_value = overlay_value;
         }
     }
+}
+
+/// Validate an absolute cgroup path and reject `.`/`..`/empty segments so
+/// configuration cannot escape `/sys/fs/cgroup` through path traversal.
+fn validate_cgroup_path(context: &str, path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!(
+            "{context} `{path}` must be an absolute cgroup path"
+        ));
+    }
+    if path == "/" {
+        return Ok(());
+    }
+    for segment in path.split('/').skip(1) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "{context} `{path}` contains an invalid path segment (empty, `.` or `..`)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_string_list(ctx: &str, field: &str, values: &[String]) -> Result<(), String> {
@@ -1244,6 +1253,17 @@ write_bps = 10000000
         assert!(parse_cfg("[monitor]\ndevices = [\"nvme0n1\"]\n").is_err());
         assert!(parse_cfg("[protection]\nprotected_cgroups = [\"relative/path\"]\n").is_err());
         assert!(parse_cfg("[limits.devices.\"bad\"]\nwrite_bps = 10\n").is_err());
+        // Path traversal or malformed segments must be rejected.
+        assert!(
+            parse_cfg("[survival]\nprotected_cgroups = [\"/system.slice/../../../etc\"]\n")
+                .is_err()
+        );
+        assert!(parse_cfg("[survival]\nexclude_cgroups = [\"/system.slice/./x\"]\n").is_err());
+        assert!(parse_cfg("[protection]\nprotected_cgroups = [\"/a//b\"]\n").is_err());
+        assert!(
+            parse_cfg("[[priority.rules]]\nclass = \"bulk\"\ncgroup_prefix = \"/a/../b\"\n")
+                .is_err()
+        );
     }
 
     #[test]

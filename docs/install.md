@@ -56,7 +56,7 @@
 |---|---|---|
 | `/run/vitalguard-rs/` | 运行状态目录 | 重启后自动消失 |
 | `/run/vitalguard-rs/survival-journal.json` | 保活模式写入前的原值记录（write-ahead journal） | 限制释放或服务退出时清空；异常退出时残留并在下次启动时用于恢复 |
-| `/run/vitalguard-rs/journal.json` | `doctor` 会检查的旧版/残留日志路径 | 正常不会长期存在 |
+| `/run/vitalguard-rs/survival-journal.json.corrupt` | journal 损坏或无法读取时的副本 | 仅在恢复失败时出现；daemon 会拒绝继续写入，需人工检查处理后清理 |
 | `/run/vitalguard-rs.sock` | CLI 与后台进程通信的 socket | 规划中（当前版本尚未创建） |
 | systemd journal | 服务日志（`journalctl -u vitalguard-rs`） | 由系统日志统一管理 |
 | cgroup 控制文件 | 保活模式会临时写入 `cpu.weight`、`memory.low`、`cpu.max`、`memory.high`、`memory.max`、`io.max` 以及祖先的 `cgroup.subtree_control` | 释放/退出时还原；具体位置由系统 cgroup 层级决定，不是普通文件 |

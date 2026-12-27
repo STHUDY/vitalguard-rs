@@ -415,7 +415,7 @@ cgroup v2 中，只有父 cgroup 的 `cgroup.subtree_control` 启用了 `io`，�
 
 > 本节对应架构中的 reconciler + state 模块；实现时以 [architecture.md](architecture.md) 第 8–10 节为准。
 
-- 运行期日志文件：`/run/vitalguard-rs/journal.json`（tmpfs；系统重启后 journal 消失，cgroup 限制也随重建消失，无需持久化到 `/var/lib`）。
+- 运行期日志文件：`/run/vitalguard-rs/survival-journal.json`（tmpfs；系统重启后 journal 消失，cgroup 限制也随重建消失，无需持久化到 `/var/lib`）。
 - 内容（每条记录对应一个 `TargetKey`）：
   ```json
   {
@@ -453,7 +453,7 @@ cgroup v2 中，只有父 cgroup 的 `cgroup.subtree_control` 启用了 `io`，�
   - 这样即便在"已记录原始值但限制尚未生效"时崩溃，下次恢复写回原始值也是幂等无害的。
 - **启动恢复**：daemon 启动后、进入自动策略前扫描 journal：`group_limit` 尝试写回 `original_io_max`（若 cgroup 已不存在则直接清理）；`pid_scope` 尝试解除 scope 限流（scope 不存在则清理）。成功删除条目；失败保留并告警，`doctor` 与 `status` 可展示残留条目。
 - **退出恢复**：`SIGTERM`/`SIGINT`/IPC `shutdown` 时协调器以空期望状态释放全部条目；panic 无法保证完成释放，主要依赖下次启动恢复兜底。
-- **损坏处理**：journal 解析失败时保留原文件为 `journal.json.corrupt` 并告警，不自动删除；提示人工用 `doctor` 检查。
+- **损坏处理**：journal 读取/解析失败时复制为 `survival-journal.json.corrupt` 并拒绝继续写入（真实模式启动失败），不自动删除原文件；提示人工用 `doctor` 检查，确认处理后方可再次启动。
 - dry-run 不读写 journal，仅在内存中模拟。
 
 ## 6. 可选增强（默认关闭，M4 评估）

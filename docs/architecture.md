@@ -38,7 +38,7 @@
 | D3 | `policy` 纯函数 + `reconciler` 协调期望/实际状态 | 策略可完全离线模拟测试；部分失败、重试、手动/自动冲突都收敛到协调器统一处理 |
 | D4 | 单线程控制循环（actor 模型），无 async runtime；IPC 每连接一个短生命周期线程；CLI 轮询 `top` | 状态零锁、行为确定、依赖少；采样 1s 级完全够用 |
 | D5 | 整组限流直接写 cgroupfs；仅 PID 隔离使用 systemd D-Bus（`zbus`，M4 引入） | 避免 systemd 外部属性残留；cgroupfs 写入更直接、可回读校验 |
-| D6 | 运行日志（write-ahead journal）只放 `/run/vitalguard-rs/journal.json`，MVP 不引入 `/var/lib` | 系统重启后 cgroup 已重建、限制自然消失；tmpfs 足够覆盖"daemon 被杀"场景 |
+| D6 | 运行日志（write-ahead journal）只放 `/run/vitalguard-rs/survival-journal.json`，MVP 不引入 `/var/lib` | 系统重启后 cgroup 已重建、限制自然消失；tmpfs 足够覆盖"daemon 被杀"场景 |
 | D7 | 进程级隔离只依赖能连接到的 systemd manager（system / 当前 uid 的 user manager）；连接失败则告警并跳过该 PID，不做特权 helper | 控制复杂度；helper 方案留作未来扩展 |
 | D8 | 依赖精简：`clap`、`serde`/`toml`/`serde_json`、`thiserror`/`anyhow`、`tracing`、`signal-hook`、`libc`；`zbus` 仅 M4 引入 | 缩短编译时间、降低供应链面 |
 | D9 | **双作用模型**：① 任意受管对象可设 I/O 占用上限（ceiling）；② 按优先级类实现 I/O 抢占——`critical > interactive > normal > bulk`（可配置），争用时从低优先级到高优先级依次收紧，**每个类（含高优先级）都有可选 `ceiling` 硬上限**防失控程序独占设备；`critical`/受保护类不被争用性收紧 | 在 `kyber` 上由用户态闭环 + `io.max` 实现严格优先级；`io.latency`（延迟抢占）、BFQ `io.weight`/`io.prio.class` 作为可选增强在 M4 验证 |
@@ -362,7 +362,7 @@ trait Backend {
 
 ## 10. 持久化与崩溃恢复
 
-- **文件**：`/run/vitalguard-rs/journal.json`，原子写入（写临时文件 → `fsync` → `rename`）。仅运行期有效。
+- **文件**：`/run/vitalguard-rs/survival-journal.json`，原子写入（写临时文件 → `rename`；`fsync` 待补强）。仅运行期有效。
 - **写入时机（write-ahead）**：
   1. 施加新限制前，先写入 `Pending` 条目（含原始快照/原 unit 信息）；
   2. 执行 backend 操作成功 → 改为 `Applied`；
@@ -400,7 +400,7 @@ trait Backend {
 |---|---|---|
 | `/etc/vitalguard-rs/config.toml` | 主配置（可选，缺省用内置默认值） | 持久 |
 | `/run/vitalguard-rs.sock` | CLI ↔ daemon IPC，权限 `0600 root:root` | 运行期 |
-| `/run/vitalguard-rs/journal.json` | write-ahead 日志：原值快照 + 已施加条目，用于崩溃恢复 | 运行期（tmpfs） |
+| `/run/vitalguard-rs/survival-journal.json` | write-ahead 日志：原值快照 + 已施加条目，用于崩溃恢复 | 运行期（tmpfs） |
 | `/run/vitalguard-rs/daemon.lock` | 单实例 `flock` 锁 | 运行期 |
 | `/usr/bin/vitalguard-rs` | 二进制安装路径 | 持久 |
 | `/usr/lib/systemd/system/vitalguard-rs.service` | 服务单元（`packaging/vitalguard-rs.service`） | 持久 |
@@ -432,7 +432,7 @@ trait Backend {
 | systemd D-Bus 不可用 / user bus 不可达 | 禁用进程级隔离并告警一次；整组限流不受影响；混合 cgroup 仅记录"无法安全限流" |
 | 迁移 PID 后原 cgroup 消失 / 原 unit 不存在 | 保持临时 scope 直至进程退出；释放时只解除限流，不强行迁回 |
 | daemon 崩溃/被杀 | write-ahead journal 保留现场；下次启动先恢复再进入正常循环 |
-| journal 损坏 | 记录告警并保留原文件副本（`journal.json.corrupt`）；提示人工检查/使用 `doctor` |
+| journal 损坏 | 复制为 `survival-journal.json.corrupt` 并拒绝继续写入，提示人工检查/使用 `doctor` |
 | 跨内核/发行版差异 | 明确支持范围；`doctor` 自检并给出降级提示 |
 
 ## 16. 扩展性预留

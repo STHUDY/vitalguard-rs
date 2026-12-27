@@ -366,7 +366,7 @@ fn cmd_status(
     };
     let report = StatusReport {
         mode,
-        dry_run: true,
+        dry_run,
         policy_state: PolicyState::Normal,
         policy_note: i18n.t("status.policy_note").to_string(),
         snapshot: &snapshot,
@@ -636,7 +636,9 @@ fn cmd_daemon(
         Err(e) => {
             let msg = format!("{e:#}");
             eprintln!("error: {msg}");
-            if msg.contains("requires root")
+            if msg.contains("no protected processes or cgroups configured") {
+                ExitCode::from(2)
+            } else if msg.contains("requires root")
                 || msg.contains("cgroup v2 is required")
                 || msg.contains("not implemented")
                 || msg.contains("not found")

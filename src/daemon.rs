@@ -13,7 +13,6 @@ use crate::collector::Collector;
 use crate::config::Config;
 use crate::core::classifier::Classifier;
 use crate::core::model::{DeviceRef, Snapshot, format_rate};
-use crate::core::policy::PolicyState;
 use crate::guard::survival::{
     SurvivalActuator, SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
 };
@@ -37,6 +36,20 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         if !cfg.survival.enabled {
             bail!(
                 "real I/O-QoS mode is not implemented yet; enable [survival] for the keepalive guard or use --dry-run"
+            );
+        }
+        let has_rule_protection = cfg
+            .priority
+            .rules
+            .iter()
+            .any(|rule| rule.class == cfg.priority.protect_class);
+        if cfg.survival.protected_cgroups.is_empty()
+            && cfg.protection.critical_processes.is_empty()
+            && cfg.protection.protected_cgroups.is_empty()
+            && !has_rule_protection
+        {
+            bail!(
+                "no protected processes or cgroups configured; pass -c <config file or directory> or create /etc/vitalguard-rs/config.toml before running in real mode"
             );
         }
         let euid = unsafe { libc::geteuid() };
@@ -67,9 +80,14 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         None
     } else {
         let mut actuator = SurvivalActuator::new(&cfg.general.state_dir);
-        if let Err(e) = actuator.recover() {
-            warn!(error = %e, journal = %actuator.journal_path().display(), "failed to recover survival journal; continuing");
-        }
+        actuator
+            .recover()
+            .with_context(|| {
+                format!(
+                    "failed to recover survival journal {}; refusing to apply cgroup changes (inspect the journal and its .corrupt backup, restore or clear pending limits first)",
+                    actuator.journal_path().display()
+                )
+            })?;
         Some(actuator)
     };
 
@@ -90,23 +108,50 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     let mut next_tick = Instant::now();
     'outer: loop {
         let tick_start = Instant::now();
-        let snapshot = collector
-            .collect(tick_start)
-            .with_context(|| "failed to collect system snapshot")?;
-        let classification = classifier.classify(&snapshot, own_pid);
-        log_tick(&snapshot, &classification, opts.dry_run);
+        let snapshot = match collector.collect(tick_start) {
+            Ok(snapshot) => Some(snapshot),
+            Err(e) => {
+                if opts.once {
+                    return Err(e).with_context(|| "failed to collect system snapshot");
+                }
+                // Keep existing cgroup protections in place while collection
+                // is failing and retry on the next tick.
+                warn!(error = %e, "failed to collect system snapshot; keeping current limits and retrying");
+                None
+            }
+        };
 
-        if cfg.survival.enabled {
-            let step = survival_policy.step(&snapshot, &cfg.survival, tick_start, cores);
-            handle_survival_step(
-                &step,
-                &mut survival_actuator,
+        if let Some(snapshot) = snapshot {
+            let classification = classifier.classify(&snapshot, own_pid);
+            log_tick(
+                &snapshot,
+                &classification,
                 opts.dry_run,
-                &snapshot.devices,
+                survival_policy.state(),
             );
+
+            if cfg.survival.enabled {
+                let step = survival_policy.step_with_protected(
+                    &snapshot,
+                    &cfg.survival,
+                    tick_start,
+                    cores,
+                    &classification.protected_cgroups,
+                );
+                handle_survival_step(
+                    &step,
+                    &mut survival_actuator,
+                    opts.dry_run,
+                    &snapshot.devices,
+                );
+            }
+
+            if opts.once {
+                break;
+            }
         }
 
-        if opts.once || stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) {
             break;
         }
 
@@ -218,6 +263,7 @@ fn log_tick(
     snapshot: &Snapshot,
     classification: &crate::core::model::Classification,
     dry_run: bool,
+    survival_state: crate::guard::survival::SurvivalState,
 ) {
     let (critical, group, isolate, skip) = classification.kind_counts();
     let mut groups: Vec<_> = snapshot.cgroups.iter().collect();
@@ -269,7 +315,7 @@ fn log_tick(
         .map(|p| format!("{:.2}", p.some.avg10))
         .unwrap_or_else(|| "?".to_string());
 
-    info!(
+    debug!(
         dry_run,
         psi_some_avg10 = format!("{:.2}", snapshot.psi.some.avg10),
         psi_full_avg10 = format!("{:.2}", snapshot.psi.full.avg10),
@@ -282,7 +328,7 @@ fn log_tick(
         isolate_pid = isolate,
         skip,
         top = %top,
-        policy = %PolicyState::Normal,
+        survival = %survival_state,
         "tick"
     );
 }

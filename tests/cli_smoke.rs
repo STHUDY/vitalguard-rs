@@ -155,7 +155,14 @@ fn daemon_dry_run_once_succeeds() {
         eprintln!("skipping: /proc/pressure/io not available in this environment");
         return;
     }
-    let out = run(&["daemon", "--foreground", "--dry-run", "--once"]);
+    let out = run(&[
+        "--log-level",
+        "debug",
+        "daemon",
+        "--foreground",
+        "--dry-run",
+        "--once",
+    ]);
     assert!(
         out.status.success(),
         "daemon dry-run --once failed: {}",
@@ -178,6 +185,23 @@ fn daemon_refuses_real_mode_without_survival() {
     assert_eq!(out.status.code(), Some(4));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("not implemented"), "stderr: {stderr}");
+}
+
+#[test]
+fn daemon_refuses_real_mode_without_protected_targets() {
+    let path = std::env::temp_dir().join(format!(
+        "vitalguard-rs-noprotect-{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, "[survival]\nenabled = true\n").expect("write temp config");
+    let out = run(&["--config", path.to_str().unwrap(), "daemon", "--once"]);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no protected processes or cgroups configured"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

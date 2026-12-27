@@ -1,0 +1,104 @@
+//! `[survival]` 多资源保活配置（阈值、保护/排除 cgroup、CPU/内存/IO 上限默认值）。
+
+use serde::{Deserialize, Serialize};
+
+use super::MIB;
+
+/// Multi-resource keepalive configuration ("survival guard").
+///
+/// Under CPU/memory/I/O pressure it protects critical service cgroups
+/// (CPU weight, memory.low) and caps the heaviest non-critical cgroups
+/// (cpu.max, memory.high/optional memory.max, io.max).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SurvivalConfig {
+    pub enabled: bool,
+    pub sample_ms: u64,
+    pub mem_available_min_ratio: f64,
+    pub mem_available_min_bytes: u64,
+    pub mem_pressure_high: f64,
+    pub cpu_pressure_high: f64,
+    pub io_pressure_high: f64,
+    pub trigger_samples: u32,
+    pub release_samples: u32,
+    pub cooldown_secs: u64,
+    /// Minimum time after a release before the guard may engage again
+    /// (lets PSI moving averages decay and avoids engage/release flapping).
+    pub rearm_secs: u64,
+    pub protected_cgroups: Vec<String>,
+    pub exclude_cgroups: Vec<String>,
+    pub reserve_cpus: f64,
+    pub max_offenders: usize,
+    pub offender_min_memory_bytes: u64,
+    /// A cgroup triggered only by memory pressure must hold at least this
+    /// fraction of MemTotal to be considered a memory offender.
+    pub memory_trigger_ratio: f64,
+    pub offender_min_cpu_pct: f64,
+    pub offender_min_io_bps: u64,
+    pub offender_memory_ratio: f64,
+    pub offender_memory_min_bytes: u64,
+    pub critical_memory_low_bytes: u64,
+    pub critical_cpu_weight: u32,
+    /// A protected cgroup using more than this fraction of total CPU capacity
+    /// (cores × 100%) is considered an extreme consumer and gets a cpu.max cap.
+    pub protected_high_cpu_ratio: f64,
+    /// cpu.max cap applied to an extreme protected cgroup (fraction of cores).
+    pub protected_cap_cpu_ratio: f64,
+    /// Protected cgroup memory.current >= ratio × MemTotal while memory pressure
+    /// is active triggers a memory.high cap.
+    pub protected_high_memory_ratio: f64,
+    /// memory.high cap applied to an extreme protected memory consumer.
+    pub protected_memory_cap_ratio: f64,
+    /// Protected cgroup read+write >= this rate triggers an io.max cap.
+    pub protected_high_io_bps: u64,
+    pub offender_io_read_bps: u64,
+    pub offender_io_write_bps: u64,
+    pub offender_io_read_iops: u64,
+    pub offender_io_write_iops: u64,
+    pub apply_io_limits: bool,
+    pub enable_memory_max: bool,
+    pub memory_max_ratio: f64,
+}
+
+impl Default for SurvivalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sample_ms: 500,
+            mem_available_min_ratio: 0.10,
+            mem_available_min_bytes: 128 * MIB,
+            mem_pressure_high: 10.0,
+            cpu_pressure_high: 40.0,
+            io_pressure_high: 30.0,
+            trigger_samples: 2,
+            release_samples: 8,
+            cooldown_secs: 5,
+            rearm_secs: 10,
+            // 不在代码中写死任何默认进程/cgroup 名单；由配置文件（config/*.toml）提供。
+            protected_cgroups: Vec::new(),
+            exclude_cgroups: Vec::new(),
+            reserve_cpus: 1.0,
+            max_offenders: 3,
+            offender_min_memory_bytes: 16 * MIB,
+            memory_trigger_ratio: 0.20,
+            offender_min_cpu_pct: 25.0,
+            offender_min_io_bps: 10 * MIB,
+            offender_memory_ratio: 0.35,
+            offender_memory_min_bytes: 64 * MIB,
+            critical_memory_low_bytes: 16 * MIB,
+            critical_cpu_weight: 10_000,
+            protected_high_cpu_ratio: 0.8,
+            protected_cap_cpu_ratio: 0.5,
+            protected_high_memory_ratio: 0.5,
+            protected_memory_cap_ratio: 0.4,
+            protected_high_io_bps: 100 * MIB,
+            offender_io_read_bps: 50 * MIB,
+            offender_io_write_bps: 20 * MIB,
+            offender_io_read_iops: 2_000,
+            offender_io_write_iops: 1_000,
+            apply_io_limits: true,
+            enable_memory_max: false,
+            memory_max_ratio: 1.5,
+        }
+    }
+}

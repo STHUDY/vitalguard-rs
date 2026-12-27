@@ -1,0 +1,7 @@
+nr_free_pages 1234567
+nr_dirty 12345
+nr_writeback 678
+nr_dirty_threshold 100000
+nr_dirty_background_threshold 50000
+pgpgin 111111
+pgpgout 222222

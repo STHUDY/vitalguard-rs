@@ -1,0 +1,19 @@
+[Unit]
+Description=vitalguard-rs - Linux multi-resource keepalive and block I/O guard
+Documentation=file:/usr/share/doc/vitalguard-rs/README.md
+After=local-fs.target systemd-journald.socket
+ConditionPathExists=/sys/fs/cgroup/cgroup.controllers
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/vitalguard-rs -c /etc/vitalguard-rs/10-system.toml /etc/vitalguard-rs/20-desktop.toml daemon --foreground
+ExecReload=/bin/kill -SIGHUP $MAINPID
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+# The daemon writes cgroupfs and systemd scopes, so it runs as root.
+# Do not enable ProtectKernelTunables=yes or ProtectControlGroups=yes:
+# cgroup writes would fail.
+
+[Install]
+WantedBy=multi-user.target

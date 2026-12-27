@@ -1,0 +1,29 @@
+# 桌面 UI 关键进程（合成器、面板、输入法）；与 10-system.toml 的 critical_processes 数组按顺序拼接。
+
+[protection]
+critical_processes = [
+  # 合成器 / 显示服务
+  "kwin_wayland",
+  "kwin_wayland_wr",
+  "kwin_x11",
+  "mutter",
+  "gnome-shell",
+  "Xorg",
+  "Xwayland",
+  "Hyprland",
+  "sway",
+  "weston",
+  # 面板 / 桌面壳
+  "plasmashell",
+  "ksmserver",
+  "kded5",
+  "kded6",
+  "lattedock",
+  "waybar",
+  # 输入法
+  "fcitx5",
+  "fcitx5-wayland",
+  "fcitx",
+  "ibus-daemon",
+  "ibus-portal",
+]

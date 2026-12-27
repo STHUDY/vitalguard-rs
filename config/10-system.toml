@@ -1,0 +1,36 @@
+# 基础系统与远程接入关键进程（代码中不再内置任何默认进程名单）
+# 关键进程名单完全由配置文件提供，可用 -c 组合多个文件加载：
+#   vitalguard-rs -c config/10-system.toml config/20-desktop.toml status --dry-run
+
+[protection]
+critical_processes = [
+  # 会话 / 系统基础
+  "systemd",
+  "dbus-daemon",
+  "dbus-broker",
+  "pipewire",
+  "wireplumber",
+  "pulseaudio",
+  "polkitd",
+  "xdg-desktop-portal*",
+  # 远程接入 / 恢复通道
+  "sshd",
+  "sshd-session",
+  "ssh",
+  "systemd-logind",
+  "login",
+  "agetty",
+  # 多路复用会话服务端（可选）
+  "tmux",
+  "screen",
+]
+
+[survival]
+# 保活模式的关键 cgroup（只调高 cpu.weight / memory.low，不被当作普通 offender）
+protected_cgroups = [
+  "/system.slice/ssh.service",
+  "/system.slice/systemd-logind.service",
+  "/system.slice/dbus.service",
+  "/system.slice/systemd-journald.service",
+]
+exclude_cgroups = ["/init.scope"]

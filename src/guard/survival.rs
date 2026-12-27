@@ -1,0 +1,1652 @@
+//! Multi-resource keepalive ("survival guard").
+//!
+//! Triggered by fast memory-headroom exhaustion or CPU/memory/I/O pressure, it
+//! protects critical service cgroups (CPU weight, memory.low) and caps the
+//! heaviest non-critical cgroups (cpu.max, memory.high / optional memory.max,
+//! io.max). All cgroup files modified are journaled write-ahead and restored
+//! on release, exit, or next startup.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
+
+use crate::config::SurvivalConfig;
+use crate::core::model::{CgroupPath, DeviceRef, Snapshot};
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SurvivalState {
+    Idle,
+    Active,
+}
+
+impl fmt::Display for SurvivalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Idle => f.write_str("idle"),
+            Self::Active => f.write_str("active"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectionSpec {
+    pub cgroup: CgroupPath,
+    pub cpu_weight: u32,
+    pub memory_low_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoLimitSpec {
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub read_iops: u64,
+    pub write_iops: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffenderSpec {
+    pub cgroup: CgroupPath,
+    pub cpu_quota_usec: u64,
+    pub cpu_period_usec: u64,
+    pub memory_high_bytes: u64,
+    pub memory_max_bytes: Option<u64>,
+    pub io: Option<IoLimitSpec>,
+}
+
+impl fmt::Display for OffenderSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} cpu.max={}/{} mem.high={}MiB",
+            self.cgroup.as_str(),
+            self.cpu_quota_usec,
+            self.cpu_period_usec,
+            self.memory_high_bytes / (1024 * 1024)
+        )
+    }
+}
+
+/// Hard ceiling applied to a protected cgroup when it becomes an extreme
+/// consumer itself. Only the triggered dimensions are set; protections
+/// (cpu.weight / memory.low) remain in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedLimitSpec {
+    pub cgroup: CgroupPath,
+    pub cpu_max: Option<(u64, u64)>,
+    pub memory_high_bytes: Option<u64>,
+    pub memory_max_bytes: Option<u64>,
+    pub io: Option<IoLimitSpec>,
+}
+
+impl fmt::Display for ProtectedLimitSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = vec![format!("{} protected-ceiling", self.cgroup.as_str())];
+        if let Some((q, p)) = self.cpu_max {
+            parts.push(format!("cpu.max={q}/{p}"));
+        }
+        if let Some(m) = self.memory_high_bytes {
+            parts.push(format!("mem.high={}MiB", m / (1024 * 1024)));
+        }
+        if self.io.is_some() {
+            parts.push("io.max".to_string());
+        }
+        write!(f, "{}", parts.join(" "))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SurvivalStep {
+    pub state: SurvivalState,
+    pub reasons: Vec<String>,
+    pub newly_engaged: bool,
+    pub released: bool,
+    pub protection: Vec<ProtectionSpec>,
+    /// Extreme-consumption protected cgroups that receive hard ceilings.
+    pub protected_limits: Vec<ProtectedLimitSpec>,
+    pub offenders: Vec<OffenderSpec>,
+}
+
+/// Pure survival-guard state machine (testable without cgroupfs).
+pub struct SurvivalPolicy {
+    state: SurvivalState,
+    high_count: u32,
+    low_count: u32,
+    active_since: Option<Instant>,
+    last_release: Option<Instant>,
+    protection: Vec<ProtectionSpec>,
+    protected_limits: Vec<ProtectedLimitSpec>,
+    offenders: Vec<OffenderSpec>,
+}
+
+impl SurvivalPolicy {
+    pub fn new() -> Self {
+        Self {
+            state: SurvivalState::Idle,
+            high_count: 0,
+            low_count: 0,
+            active_since: None,
+            last_release: None,
+            protection: Vec::new(),
+            protected_limits: Vec::new(),
+            offenders: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> SurvivalState {
+        self.state
+    }
+
+    /// 推进保活状态机并返回本次决策（纯逻辑，不触碰 cgroupfs）。
+    ///
+    /// * `Idle`：连续 `trigger_samples` 次压力成立且能选出 offender 时进入 Active；
+    ///   若只有压力但没有可限制对象则保持 Idle，避免无意义保护。
+    /// * `Active`：保持触发时确定的保护/上限集合；压力消失连续 `release_samples` 次
+    ///   且持续超过 `cooldown_secs` 后释放，并记录 `last_release` 进入 rearm 冷却。
+    pub fn step(
+        &mut self,
+        snapshot: &Snapshot,
+        cfg: &SurvivalConfig,
+        now: Instant,
+        cores: usize,
+    ) -> SurvivalStep {
+        match self.state {
+            SurvivalState::Idle => {
+                let rearm = self
+                    .last_release
+                    .map(|t| now.saturating_duration_since(t).as_secs() < cfg.rearm_secs)
+                    .unwrap_or(false);
+                let (reasons, memory_pressure) = pressure_reasons(snapshot, cfg);
+                if rearm {
+                    self.high_count = 0;
+                    return Self::step_result(self, false, false, Vec::new());
+                }
+                if reasons.is_empty() {
+                    self.high_count = 0;
+                    Self::step_result(self, false, false, reasons)
+                } else {
+                    self.high_count = self.high_count.saturating_add(1);
+                    if self.high_count >= cfg.trigger_samples {
+                        let offenders = select_offenders(snapshot, cfg, cores, memory_pressure);
+                        if offenders.is_empty() {
+                            // Pressure exists but nothing safe to cap (e.g. baseline
+                            // headroom is low with no heavy cgroup): do not engage
+                            // and do not leave protections applied indefinitely.
+                            self.high_count = 0;
+                            return Self::step_result(self, false, false, reasons);
+                        }
+                        self.state = SurvivalState::Active;
+                        self.active_since = Some(now);
+                        self.high_count = 0;
+                        self.low_count = 0;
+                        self.protection = build_protection(cfg);
+                        self.protected_limits =
+                            select_protected_limits(snapshot, cfg, cores, memory_pressure);
+                        self.offenders = offenders;
+                        Self::step_result(self, true, false, reasons)
+                    } else {
+                        Self::step_result(self, false, false, reasons)
+                    }
+                }
+            }
+            SurvivalState::Active => {
+                // Global memory/IO PSI can stay inflated by tasks throttled by
+                // the limits we applied; use MemAvailable headroom + CPU PSI
+                // for release decisions (memory PSI is only an idle fallback).
+                let (reasons, _) = pressure_reasons(snapshot, cfg);
+                if reasons.is_empty() {
+                    self.low_count = self.low_count.saturating_add(1);
+                    self.high_count = 0;
+                    let elapsed = self
+                        .active_since
+                        .map(|t| now.saturating_duration_since(t).as_secs())
+                        .unwrap_or(0);
+                    if self.low_count >= cfg.release_samples && elapsed >= cfg.cooldown_secs {
+                        self.state = SurvivalState::Idle;
+                        self.protection.clear();
+                        self.protected_limits.clear();
+                        self.offenders.clear();
+                        self.active_since = None;
+                        self.last_release = Some(now);
+                        self.low_count = 0;
+                        return Self::step_result(self, false, true, reasons);
+                    }
+                } else {
+                    self.high_count = self.high_count.saturating_add(1);
+                    self.low_count = 0;
+                }
+                Self::step_result(self, false, false, reasons)
+            }
+        }
+    }
+
+    fn step_result(
+        policy: &SurvivalPolicy,
+        newly_engaged: bool,
+        released: bool,
+        reasons: Vec<String>,
+    ) -> SurvivalStep {
+        SurvivalStep {
+            state: policy.state,
+            reasons,
+            newly_engaged,
+            released,
+            protection: policy.protection.clone(),
+            protected_limits: policy.protected_limits.clone(),
+            offenders: policy.offenders.clone(),
+        }
+    }
+}
+
+impl Default for SurvivalPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Evaluate pressure signals. Returns `(reasons, memory_triggered)`.
+///
+/// Memory is driven by `MemAvailable` headroom (fast and not self-inflated by
+/// memory.high throttling). Global memory PSI is used only as a fallback when
+/// `/proc/meminfo` is unavailable. I/O PSI is intentionally not a trigger for
+/// the survival guard: tasks throttled by `io.max` keep global I/O PSI high.
+fn pressure_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> (Vec<String>, bool) {
+    let mut reasons = Vec::new();
+    let mut memory_triggered = false;
+
+    if let Some(mem) = &snapshot.memory {
+        let total = mem.total_kb.saturating_mul(1024);
+        let avail = mem.available_kb.saturating_mul(1024);
+        let ratio_min = (total as f64 * cfg.mem_available_min_ratio) as u64;
+        let min = cfg.mem_available_min_bytes.max(ratio_min);
+        if avail < min {
+            memory_triggered = true;
+            reasons.push(format!(
+                "mem_available={}MiB<{}MiB",
+                avail / (1024 * 1024),
+                min / (1024 * 1024)
+            ));
+        }
+    }
+    if snapshot.memory.is_none()
+        && let Some(p) = &snapshot.memory_pressure
+        && cfg.mem_pressure_high > 0.0
+        && p.some.avg10 >= cfg.mem_pressure_high
+    {
+        memory_triggered = true;
+        reasons.push(format!("psi_mem_some={:.2}%", p.some.avg10));
+    }
+    if let Some(p) = &snapshot.cpu_pressure
+        && cfg.cpu_pressure_high > 0.0
+        && p.some.avg10 >= cfg.cpu_pressure_high
+    {
+        reasons.push(format!("psi_cpu_some={:.2}%", p.some.avg10));
+    }
+    (reasons, memory_triggered)
+}
+
+/// 根据 `protected_cgroups` 配置生成保护规格（去重；不判断 cgroup 是否存在，由执行器跳过缺失项）。
+fn build_protection(cfg: &SurvivalConfig) -> Vec<ProtectionSpec> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in &cfg.protected_cgroups {
+        let path = CgroupPath::new(raw.as_str());
+        if seen.insert(path.clone()) {
+            out.push(ProtectionSpec {
+                cgroup: path,
+                cpu_weight: cfg.critical_cpu_weight,
+                memory_low_bytes: cfg.critical_memory_low_bytes,
+            });
+        }
+    }
+    out
+}
+
+/// Protected cgroups are normally never capped, but a protected service that
+/// itself becomes an extreme CPU / memory / I/O consumer gets a hard ceiling
+/// on the triggered dimension(s) so it cannot take down the whole host.
+fn select_protected_limits(
+    snapshot: &Snapshot,
+    cfg: &SurvivalConfig,
+    cores: usize,
+    memory_triggered: bool,
+) -> Vec<ProtectedLimitSpec> {
+    let protected: Vec<CgroupPath> = cfg
+        .protected_cgroups
+        .iter()
+        .map(|p| CgroupPath::new(p.as_str()))
+        .collect();
+    if protected.is_empty() {
+        return Vec::new();
+    }
+    let cores_f = cores.max(1) as f64;
+    let total_mem = snapshot
+        .memory
+        .map(|m| m.total_kb.saturating_mul(1024))
+        .unwrap_or(0);
+    let cpu_cap_quota =
+        ((cores_f * cfg.protected_cap_cpu_ratio).clamp(0.1, cores_f) * 100_000.0).round() as u64;
+    let memory_cap = if total_mem > 0 {
+        ((total_mem as f64 * cfg.protected_memory_cap_ratio) as u64)
+            .max(cfg.critical_memory_low_bytes)
+    } else {
+        cfg.critical_memory_low_bytes.saturating_mul(2)
+    };
+
+    let mut out = Vec::new();
+    for cg in &snapshot.cgroups {
+        if cg.path.as_str() == "/" {
+            continue;
+        }
+        if !protected
+            .iter()
+            .any(|prefix| cg.path.is_same_or_descendant_of(prefix))
+        {
+            continue;
+        }
+        let cpu = cg.cpu_pct.unwrap_or(0.0);
+        let mem = cg.memory_current.unwrap_or(0);
+        let io_bps = cg.read_bps.saturating_add(cg.write_bps) as f64;
+
+        let high_cpu = cfg.protected_high_cpu_ratio > 0.0
+            && cpu > cores_f * 100.0 * cfg.protected_high_cpu_ratio;
+        let high_mem = memory_triggered
+            && cfg.protected_high_memory_ratio > 0.0
+            && total_mem > 0
+            && (mem as f64) >= total_mem as f64 * cfg.protected_high_memory_ratio;
+        let high_io = io_bps >= cfg.protected_high_io_bps as f64;
+        if !high_cpu && !high_mem && !high_io {
+            continue;
+        }
+
+        let cpu_max = if high_cpu {
+            Some((cpu_cap_quota, 100_000))
+        } else {
+            None
+        };
+        let memory_high_bytes = if high_mem { Some(memory_cap) } else { None };
+        let memory_max_bytes = if high_mem && cfg.enable_memory_max {
+            Some((memory_cap as f64 * cfg.memory_max_ratio) as u64)
+        } else {
+            None
+        };
+        let io = if high_io && cfg.apply_io_limits {
+            Some(IoLimitSpec {
+                read_bps: cfg.offender_io_read_bps,
+                write_bps: cfg.offender_io_write_bps,
+                read_iops: cfg.offender_io_read_iops,
+                write_iops: cfg.offender_io_write_iops,
+            })
+        } else {
+            None
+        };
+        out.push(ProtectedLimitSpec {
+            cgroup: cg.path.clone(),
+            cpu_max,
+            memory_high_bytes,
+            memory_max_bytes,
+            io,
+        });
+    }
+    out
+}
+
+/// 选择非保护的重负载 cgroup（offender）并计算其 CPU/内存/IO 硬上限。
+///
+/// 候选条件（满足任一）：CPU% 超阈值、读写合计超阈值、或内存触发时内存占用超阈值；
+/// 按综合得分取前 `max_offenders` 个。CPU 配额保留 `reserve_cpus` 给系统/SSH；
+/// 内存上限根据当前 MemAvailable 与 offender 现有占用动态计算，避免小内存主机上过宽。
+fn select_offenders(
+    snapshot: &Snapshot,
+    cfg: &SurvivalConfig,
+    cores: usize,
+    memory_triggered: bool,
+) -> Vec<OffenderSpec> {
+    let protected: Vec<CgroupPath> = cfg
+        .protected_cgroups
+        .iter()
+        .map(|p| CgroupPath::new(p.as_str()))
+        .collect();
+    let excluded: Vec<CgroupPath> = cfg
+        .exclude_cgroups
+        .iter()
+        .map(|p| CgroupPath::new(p.as_str()))
+        .collect();
+
+    let total_mem = snapshot
+        .memory
+        .map(|m| m.total_kb.saturating_mul(1024))
+        .unwrap_or(0);
+    let memory_offender_threshold = cfg
+        .offender_min_memory_bytes
+        .max((total_mem as f64 * cfg.memory_trigger_ratio) as u64);
+
+    let mut candidates: Vec<(f64, &crate::core::model::CgroupSample)> = Vec::new();
+    for cg in &snapshot.cgroups {
+        let path = &cg.path;
+        if path.as_str() == "/" {
+            continue;
+        }
+        if protected
+            .iter()
+            .any(|prefix| path.is_same_or_descendant_of(prefix))
+            || excluded
+                .iter()
+                .any(|prefix| path.is_same_or_descendant_of(prefix))
+        {
+            continue;
+        }
+        let cpu = cg.cpu_pct.unwrap_or(0.0);
+        let io_bps = cg.read_bps.saturating_add(cg.write_bps) as f64;
+        let mem_bytes = cg.memory_current.unwrap_or(0) as f64;
+        let active = cpu >= cfg.offender_min_cpu_pct
+            || io_bps >= cfg.offender_min_io_bps as f64
+            || (memory_triggered && mem_bytes >= memory_offender_threshold as f64);
+        if !active {
+            continue;
+        }
+        let score = cpu / 100.0 + io_bps / (50.0 * MIB) + mem_bytes / (256.0 * MIB);
+        candidates.push((score, cg));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.path.cmp(&b.1.path))
+    });
+    candidates.truncate(cfg.max_offenders.max(1));
+    let count = candidates.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let cores_f = cores.max(1) as f64;
+    let allowed_total = (cores_f - cfg.reserve_cpus).max(cores_f * 0.5).min(cores_f);
+    let per_core = (allowed_total / count as f64).clamp(0.1, cores_f);
+    let quota = ((per_core * 100_000.0).round() as u64).clamp(10_000, (cores_f * 100_000.0) as u64);
+
+    // Dynamic memory budget: non-offender services already occupy most of RAM
+    // on small hosts, so a fixed fraction of MemTotal can be far too generous.
+    // Allow offenders (in aggregate) to grow only into the free headroom above
+    // the safety reserve, capped by offender_memory_ratio of MemTotal.
+    let reserve = cfg
+        .mem_available_min_bytes
+        .max((total_mem as f64 * cfg.mem_available_min_ratio) as u64);
+    let available = snapshot
+        .memory
+        .map(|m| m.available_kb.saturating_mul(1024))
+        .unwrap_or(0);
+    let current_mems: Vec<u64> = candidates
+        .iter()
+        .map(|(_, cg)| cg.memory_current.unwrap_or(0))
+        .collect();
+    let sum_current: u64 = current_mems.iter().copied().fold(0u64, u64::saturating_add);
+    let floor_total = cfg.offender_memory_min_bytes.saturating_mul(count as u64);
+    let avail_budget = sum_current
+        .saturating_add(available)
+        .saturating_sub(reserve);
+    let ratio_budget = (total_mem as f64 * cfg.offender_memory_ratio) as u64;
+    let cap_total = avail_budget
+        .max(floor_total)
+        .min(ratio_budget.max(floor_total));
+    let per_offender_caps: Vec<u64> = current_mems
+        .iter()
+        .map(|&cur| {
+            let share = if sum_current > 0 {
+                ((cap_total as u128 * cur as u128) / sum_current as u128) as u64
+            } else {
+                cap_total / count as u64
+            };
+            share.max(cfg.offender_memory_min_bytes)
+        })
+        .collect();
+
+    let io = if cfg.apply_io_limits {
+        Some(IoLimitSpec {
+            read_bps: cfg.offender_io_read_bps,
+            write_bps: cfg.offender_io_write_bps,
+            read_iops: cfg.offender_io_read_iops,
+            write_iops: cfg.offender_io_write_iops,
+        })
+    } else {
+        None
+    };
+
+    candidates
+        .into_iter()
+        .zip(per_offender_caps)
+        .map(|((_, cg), memory_high)| {
+            let memory_max = if cfg.enable_memory_max {
+                Some((memory_high as f64 * cfg.memory_max_ratio) as u64)
+            } else {
+                None
+            };
+            OffenderSpec {
+                cgroup: cg.path.clone(),
+                cpu_quota_usec: quota,
+                cpu_period_usec: 100_000,
+                memory_high_bytes: memory_high,
+                memory_max_bytes: memory_max,
+                io: io.clone(),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Actuator: cgroupfs writes + write-ahead journal
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// journal 中的单条 cgroup 文件修改记录（保存原始内容用于还原）。
+/// `devices` 记录 `io.max` 涉及的设备号，原文件为空时用于写回 `max` 重置行。
+struct JournalEntry {
+    cgroup: String,
+    file: String,
+    original: String,
+    #[serde(default)]
+    devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 被我们修改过的祖先 `cgroup.subtree_control` 原值记录。
+struct SubtreeEntry {
+    cgroup: String,
+    original: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// 写入 `/run/vitalguard-rs/survival-journal.json` 的完整 journal 结构。
+struct JournalFile {
+    version: u32,
+    entries: Vec<JournalEntry>,
+    subtree: Vec<SubtreeEntry>,
+}
+
+/// 保活执行器：管理 write-ahead journal，对 cgroupfs 写入保护值/上限并可完整回滚。
+pub struct SurvivalActuator {
+    journal_path: PathBuf,
+    entries: BTreeMap<(String, String), JournalEntry>,
+    subtree: BTreeMap<String, String>,
+}
+
+impl SurvivalActuator {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            journal_path: state_dir.join("survival-journal.json"),
+            entries: BTreeMap::new(),
+            subtree: BTreeMap::new(),
+        }
+    }
+
+    pub fn journal_path(&self) -> &Path {
+        &self.journal_path
+    }
+
+    /// True if any cgroup change is still pending restoration.
+    pub fn has_pending(&self) -> bool {
+        !self.entries.is_empty() || !self.subtree.is_empty()
+    }
+
+    /// Restore any limits left by a previous crashed daemon.
+    pub fn recover(&mut self) -> io::Result<()> {
+        if !self.journal_path.exists() {
+            return Ok(());
+        }
+        let text = fs::read_to_string(&self.journal_path)?;
+        let journal: JournalFile = serde_json::from_str(&text).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt {}: {e}", self.journal_path.display()),
+            )
+        })?;
+        for entry in journal.entries {
+            self.entries
+                .insert((entry.cgroup.clone(), entry.file.clone()), entry);
+        }
+        for entry in journal.subtree {
+            self.subtree.insert(entry.cgroup, entry.original);
+        }
+        info!(
+            entries = self.entries.len(),
+            subtree = self.subtree.len(),
+            "recovering survival-guard limits from previous run"
+        );
+        self.restore_all();
+        Ok(())
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        if self.entries.is_empty() && self.subtree.is_empty() {
+            if self.journal_path.exists() {
+                fs::remove_file(&self.journal_path)?;
+            }
+            return Ok(());
+        }
+        if let Some(parent) = self.journal_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = JournalFile {
+            version: 1,
+            entries: self.entries.values().cloned().collect(),
+            subtree: self
+                .subtree
+                .iter()
+                .map(|(cgroup, original)| SubtreeEntry {
+                    cgroup: cgroup.clone(),
+                    original: original.clone(),
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string_pretty(&file)
+            .map_err(|e| io::Error::other(format!("serialize survival journal: {e}")))?;
+        let tmp = self.journal_path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &self.journal_path)?;
+        Ok(())
+    }
+
+    /// Apply protections and offender caps for an Active step.
+    pub fn apply(&mut self, step: &SurvivalStep, devices: &[DeviceRef]) {
+        for spec in &step.protection {
+            self.apply_protection(spec);
+        }
+        for limit in &step.protected_limits {
+            self.apply_protected_limit(limit, devices);
+        }
+        for offender in &step.offenders {
+            self.apply_offender(offender, devices);
+        }
+        if let Err(e) = self.persist() {
+            warn!(error = %e, "failed to persist survival journal");
+        }
+    }
+
+    /// 对受保护 cgroup 只升不降地提高 `cpu.weight` 与 `memory.low`；必要时先启用 cpu 控制器。
+    fn apply_protection(&mut self, spec: &ProtectionSpec) {
+        let cg = spec.cgroup.as_str();
+        // Ensure cpu controller files exist for services under slices where
+        // systemd did not enable the cpu controller (e.g. system.slice).
+        if let Err(e) = self.ensure_controller(cg, "cpu") {
+            debug!(cgroup = cg, error = %e, "cpu controller unavailable for protection");
+        }
+        // cpu.weight: raise only.
+        match read_cg_file(cg, "cpu.weight") {
+            Ok(original) => {
+                let orig_val = original.trim().parse::<u32>().unwrap_or(0);
+                let desired = orig_val.max(spec.cpu_weight).min(10_000);
+                if desired > orig_val {
+                    if let Err(e) = self.apply_file(cg, "cpu.weight", &desired.to_string(), &[]) {
+                        warn!(cgroup = cg, error = %e, "failed to raise cpu.weight");
+                    } else {
+                        debug!(cgroup = cg, cpu_weight = desired, "raised cpu.weight");
+                    }
+                }
+            }
+            Err(e) => debug!(cgroup = cg, error = %e, "cpu.weight not readable; skipped"),
+        }
+        // memory.low: raise only.
+        if spec.memory_low_bytes > 0 {
+            match read_cg_file(cg, "memory.low") {
+                Ok(original) => {
+                    let orig_val = original.trim().parse::<u64>().unwrap_or(0);
+                    let desired = orig_val.max(spec.memory_low_bytes);
+                    if desired > orig_val {
+                        if let Err(e) = self.apply_file(cg, "memory.low", &desired.to_string(), &[])
+                        {
+                            warn!(cgroup = cg, error = %e, "failed to raise memory.low");
+                        } else {
+                            debug!(cgroup = cg, memory_low = desired, "raised memory.low");
+                        }
+                    }
+                }
+                Err(e) => debug!(cgroup = cg, error = %e, "memory.low not readable; skipped"),
+            }
+        }
+    }
+
+    /// 对“自身超高占用”的受保护 cgroup 施加仅限触发维度的硬上限（cpu.max / memory.high/max / io.max）。
+    fn apply_protected_limit(&mut self, spec: &ProtectedLimitSpec, devices: &[DeviceRef]) {
+        let cg = spec.cgroup.as_str();
+        if let Some((quota, period)) = spec.cpu_max {
+            if let Err(e) = self.ensure_controller(cg, "cpu") {
+                debug!(cgroup = cg, error = %e, "cpu controller unavailable for protected ceiling");
+            } else {
+                match read_cg_file(cg, "cpu.max") {
+                    Ok(original) => {
+                        if let Some(desired) = cap_cpu_max(&original, quota, period)
+                            && let Err(e) = self.apply_file(cg, "cpu.max", &desired, &[])
+                        {
+                            warn!(cgroup = cg, error = %e, "failed to apply protected cpu.max ceiling");
+                        }
+                    }
+                    Err(e) => debug!(cgroup = cg, error = %e, "cpu.max not readable; skipped"),
+                }
+            }
+        }
+        if spec.memory_high_bytes.is_some() || spec.memory_max_bytes.is_some() {
+            if let Err(e) = self.ensure_controller(cg, "memory") {
+                debug!(cgroup = cg, error = %e, "memory controller unavailable for protected ceiling");
+            } else {
+                if let Some(bytes) = spec.memory_high_bytes {
+                    match read_cg_file(cg, "memory.high") {
+                        Ok(original) => {
+                            if let Some(desired) = cap_memory_value(&original, bytes)
+                                && let Err(e) = self.apply_file(cg, "memory.high", &desired, &[])
+                            {
+                                warn!(cgroup = cg, error = %e, "failed to apply protected memory.high ceiling");
+                            }
+                        }
+                        Err(e) => {
+                            debug!(cgroup = cg, error = %e, "memory.high not readable; skipped")
+                        }
+                    }
+                }
+                if let Some(bytes) = spec.memory_max_bytes {
+                    match read_cg_file(cg, "memory.max") {
+                        Ok(original) => {
+                            if let Some(desired) = cap_memory_value(&original, bytes)
+                                && let Err(e) = self.apply_file(cg, "memory.max", &desired, &[])
+                            {
+                                warn!(cgroup = cg, error = %e, "failed to apply protected memory.max ceiling");
+                            }
+                        }
+                        Err(e) => {
+                            debug!(cgroup = cg, error = %e, "memory.max not readable; skipped")
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(io) = &spec.io
+            && !devices.is_empty()
+        {
+            if let Err(e) = self.ensure_controller(cg, "io") {
+                debug!(cgroup = cg, error = %e, "io.max skipped for protected ceiling");
+                return;
+            }
+            match read_cg_file(cg, "io.max") {
+                Ok(original) => {
+                    let desired = build_io_max(&original, devices, io);
+                    let device_list: Vec<String> =
+                        devices.iter().map(|d| d.id.to_string()).collect();
+                    if !desired.trim().is_empty()
+                        && desired.trim() != original.trim()
+                        && let Err(e) = self.apply_file(cg, "io.max", &desired, &device_list)
+                    {
+                        warn!(cgroup = cg, error = %e, "failed to apply protected io.max ceiling");
+                    }
+                }
+                Err(e) => debug!(cgroup = cg, error = %e, "io.max not readable; skipped"),
+            }
+        }
+    }
+
+    /// 对普通重负载 cgroup 施加 cpu.max、memory.high、可选 memory.max 与 io.max（保留更严格的已有上限）。
+    fn apply_offender(&mut self, spec: &OffenderSpec, devices: &[DeviceRef]) {
+        let cg = spec.cgroup.as_str();
+
+        if let Err(e) = self.ensure_controller(cg, "cpu") {
+            debug!(cgroup = cg, error = %e, "cpu controller unavailable for offender");
+        }
+        if let Err(e) = self.ensure_controller(cg, "memory") {
+            debug!(cgroup = cg, error = %e, "memory controller unavailable for offender");
+        }
+
+        // cpu.max
+        match read_cg_file(cg, "cpu.max") {
+            Ok(original) => {
+                if let Some(desired) =
+                    cap_cpu_max(&original, spec.cpu_quota_usec, spec.cpu_period_usec)
+                    && let Err(e) = self.apply_file(cg, "cpu.max", &desired, &[])
+                {
+                    warn!(cgroup = cg, error = %e, "failed to apply cpu.max");
+                }
+            }
+            Err(e) => debug!(cgroup = cg, error = %e, "cpu.max not readable; skipped"),
+        }
+
+        // memory.high
+        match read_cg_file(cg, "memory.high") {
+            Ok(original) => {
+                if let Some(desired) = cap_memory_value(&original, spec.memory_high_bytes)
+                    && let Err(e) = self.apply_file(cg, "memory.high", &desired, &[])
+                {
+                    warn!(cgroup = cg, error = %e, "failed to apply memory.high");
+                }
+            }
+            Err(e) => debug!(cgroup = cg, error = %e, "memory.high not readable; skipped"),
+        }
+
+        // optional memory.max
+        if let Some(max_bytes) = spec.memory_max_bytes {
+            match read_cg_file(cg, "memory.max") {
+                Ok(original) => {
+                    if let Some(desired) = cap_memory_value(&original, max_bytes)
+                        && let Err(e) = self.apply_file(cg, "memory.max", &desired, &[])
+                    {
+                        warn!(cgroup = cg, error = %e, "failed to apply memory.max");
+                    }
+                }
+                Err(e) => debug!(cgroup = cg, error = %e, "memory.max not readable; skipped"),
+            }
+        }
+
+        // io.max (best effort: requires io controller along the ancestor chain)
+        if let Some(io) = &spec.io
+            && !devices.is_empty()
+        {
+            if let Err(e) = self.ensure_controller(cg, "io") {
+                debug!(cgroup = cg, error = %e, "io.max skipped (io controller unavailable)");
+                return;
+            }
+            match read_cg_file(cg, "io.max") {
+                Ok(original) => {
+                    let desired = build_io_max(&original, devices, io);
+                    let device_list: Vec<String> =
+                        devices.iter().map(|d| d.id.to_string()).collect();
+                    if !desired.trim().is_empty()
+                        && desired.trim() != original.trim()
+                        && let Err(e) = self.apply_file(cg, "io.max", &desired, &device_list)
+                    {
+                        warn!(cgroup = cg, error = %e, "failed to apply io.max");
+                    }
+                }
+                Err(e) => debug!(cgroup = cg, error = %e, "io.max not readable; skipped"),
+            }
+        }
+    }
+
+    /// Read original value, record it write-ahead, then write the new value.
+    /// Values are always compared trimmed; no-op when unchanged.
+    fn apply_file(
+        &mut self,
+        cgroup: &str,
+        file: &str,
+        desired: &str,
+        devices: &[String],
+    ) -> io::Result<()> {
+        let path = cg_path(cgroup).join(file);
+        if !path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} does not exist", path.display()),
+            ));
+        }
+        let original = fs::read_to_string(&path)?;
+        if original.trim() == desired.trim() {
+            return Ok(());
+        }
+        let key = (cgroup.to_string(), file.to_string());
+        if !self.entries.contains_key(&key) {
+            self.entries.insert(
+                key.clone(),
+                JournalEntry {
+                    cgroup: cgroup.to_string(),
+                    file: file.to_string(),
+                    original: original.clone(),
+                    devices: devices.to_vec(),
+                },
+            );
+            self.persist()?;
+        }
+        fs::write(&path, format!("{}\n", desired.trim()))?;
+        Ok(())
+    }
+
+    /// Ensure `controller` is enabled in `subtree_control` along the ancestor
+    /// chain of `cgroup` so that the leaf gets its controller interface files.
+    fn ensure_controller(&mut self, cgroup: &str, controller: &str) -> io::Result<()> {
+        let ancestors = controller_ancestors(cgroup);
+        for anc in &ancestors {
+            let dir = cg_path(anc);
+            if !dir.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("cgroup {anc} not found"),
+                ));
+            }
+            let controllers = fs::read_to_string(dir.join("cgroup.controllers"))?;
+            if !has_token(&controllers, controller) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("{controller} controller not available at {anc}"),
+                ));
+            }
+            let subtree = fs::read_to_string(dir.join("cgroup.subtree_control"))?;
+            if !has_token(&subtree, controller) {
+                if !self.subtree.contains_key(anc) {
+                    self.subtree.insert(anc.clone(), subtree.clone());
+                    self.persist()?;
+                }
+                if let Err(e) = fs::write(
+                    dir.join("cgroup.subtree_control"),
+                    format!("+{controller}\n"),
+                ) {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("enable +{controller} at {anc}: {e}"),
+                    ));
+                }
+            }
+        }
+        let leaf_file = cg_path(cgroup).join(format!("{controller}.max"));
+        // Not every controller exposes `<controller>.max` (cpu uses cpu.max,
+        // memory uses memory.max, io uses io.max) — just verify the directory
+        // now exposes at least one controller file.
+        let leaf_dir = cg_path(cgroup);
+        let exposed = leaf_dir.join(format!("{controller}.max")).exists()
+            || leaf_dir.join(format!("{controller}.weight")).exists()
+            || match controller {
+                "memory" => leaf_dir.join("memory.current").exists(),
+                _ => leaf_file.exists(),
+            };
+        if !exposed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{controller} interface not available in {} after enabling controller",
+                    leaf_dir.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restore all modified cgroup files and subtree controls.
+    pub fn restore_all(&mut self) {
+        let keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let Some(entry) = self.entries.get(&key).cloned() else {
+                continue;
+            };
+            let path = cg_path(&entry.cgroup).join(&entry.file);
+            if !path.exists() {
+                self.entries.remove(&key);
+                continue;
+            }
+            let restore_value = if entry.file == "io.max" && entry.original.trim().is_empty() {
+                entry
+                    .devices
+                    .iter()
+                    .map(|dev| format!("{dev} rbps=max wbps=max riops=max wiops=max"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                entry.original.clone()
+            };
+            let result = if restore_value.trim().is_empty() {
+                Ok(())
+            } else {
+                fs::write(&path, format!("{}\n", restore_value.trim()))
+            };
+            match result {
+                Ok(()) => {
+                    self.entries.remove(&key);
+                }
+                Err(e) => {
+                    warn!(cgroup = entry.cgroup, file = entry.file, error = %e, "failed to restore cgroup file");
+                }
+            }
+        }
+
+        // Restore subtree_control deepest-first: remove controllers that we added.
+        let mut subtree_keys: Vec<String> = self.subtree.keys().cloned().collect();
+        subtree_keys.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+        for anc in subtree_keys {
+            let Some(original) = self.subtree.get(&anc).cloned() else {
+                continue;
+            };
+            let dir = cg_path(&anc);
+            let current =
+                fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap_or_default();
+            let original_tokens: BTreeSet<&str> = original.split_whitespace().collect();
+            let to_remove: Vec<String> = current
+                .split_whitespace()
+                .filter(|tok| !original_tokens.contains(tok))
+                .map(ToOwned::to_owned)
+                .collect();
+            let mut failed = false;
+            for ctrl in to_remove {
+                // Removing a controller can transiently return EBUSY while
+                // descendant css's are still being offlined; retry briefly
+                // (remaining failures stay journaled and are retried later).
+                let mut ok = false;
+                let mut last_err = None;
+                for attempt in 0..4 {
+                    match fs::write(dir.join("cgroup.subtree_control"), format!("-{ctrl}\n")) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if attempt < 3 {
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    if let Some(e) = last_err {
+                        warn!(cgroup = anc, controller = ctrl, error = %e, "failed to remove controller from subtree_control");
+                    }
+                    failed = true;
+                }
+            }
+            if !failed {
+                self.subtree.remove(&anc);
+            }
+        }
+
+        if let Err(e) = self.persist() {
+            warn!(error = %e, "failed to update survival journal after restore");
+        }
+    }
+}
+
+/// 执行器析构时尽力还原，作为退出路径的兜底（正常运行路径会显式 restore_all）。
+impl Drop for SurvivalActuator {
+    fn drop(&mut self) {
+        self.restore_all();
+    }
+}
+
+/// 将 cgroup v2 路径转换为 `/sys/fs/cgroup` 下的绝对目录路径。
+fn cg_path(cgroup: &str) -> PathBuf {
+    if cgroup == "/" {
+        PathBuf::from("/sys/fs/cgroup")
+    } else {
+        PathBuf::from("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'))
+    }
+}
+
+/// 读取叶子 cgroup 的控制文件内容。
+fn read_cg_file(cgroup: &str, file: &str) -> io::Result<String> {
+    fs::read_to_string(cg_path(cgroup).join(file))
+}
+
+/// 按空白分词后判断是否包含指定控制器/标志。
+fn has_token(haystack: &str, needle: &str) -> bool {
+    haystack.split_whitespace().any(|t| t == needle)
+}
+
+/// Ancestor cgroups whose `subtree_control` must contain a controller for
+/// `cgroup`'s own interface files to exist: `/`, `/a`, `/a/b` for `/a/b/c`.
+fn controller_ancestors(cgroup: &str) -> Vec<String> {
+    let path = CgroupPath::new(cgroup);
+    let mut chain = path.ancestors_excluding_root();
+    chain.reverse(); // /a, /a/b, /a/b/c
+    if !chain.is_empty() {
+        chain.pop(); // drop leaf itself
+    }
+    let mut out = vec!["/".to_string()];
+    out.extend(chain.into_iter().map(|p| p.as_str().to_string()));
+    out
+}
+
+/// Apply `quota period` unless the existing `cpu.max` is already stricter.
+fn cap_cpu_max(original: &str, quota: u64, period: u64) -> Option<String> {
+    let mut parts = original.split_whitespace();
+    let first = parts.next().unwrap_or("max");
+    if let Ok(orig_quota) = first.parse::<u64>() {
+        let orig_period = parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(period);
+        // Compare normalized rates (quota / period).
+        if orig_quota as f64 / orig_period as f64 <= quota as f64 / period as f64 {
+            return None;
+        }
+    }
+    Some(format!("{quota} {period}"))
+}
+
+/// Apply a byte limit unless the existing value is already stricter; `"max"`
+/// is treated as unlimited.
+fn cap_memory_value(original: &str, desired: u64) -> Option<String> {
+    let trimmed = original.trim();
+    if trimmed != "max"
+        && let Ok(orig) = trimmed.parse::<u64>()
+        && orig <= desired
+    {
+        return None;
+    }
+    Some(desired.to_string())
+}
+
+/// Build new `io.max` content: preserve unrelated device lines, set caps for
+/// managed devices.
+fn build_io_max(original: &str, devices: &[DeviceRef], io: &IoLimitSpec) -> String {
+    let mut lines: BTreeMap<String, String> = BTreeMap::new();
+    for line in original.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(dev) = line.split_whitespace().next() {
+            lines.insert(dev.to_string(), line.to_string());
+        }
+    }
+    for dev in devices {
+        let id = dev.id.to_string();
+        lines.insert(
+            id.clone(),
+            format!(
+                "{id} rbps={} wbps={} riops={} wiops={}",
+                io.read_bps, io.write_bps, io.read_iops, io.write_iops
+            ),
+        );
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let out: Vec<String> = lines.into_values().collect();
+    out.join("\n")
+}
+
+pub fn online_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// 测试用保活配置：从仓库随附的配置文件加载（保护 cgroup 名单不在代码中写死）。
+    fn loaded_survival_cfg() -> SurvivalConfig {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        Config::load_files(&[root.join("config/10-system.toml")])
+            .expect("shipped config files should load")
+            .survival
+    }
+    use crate::core::model::{CgroupSample, DeviceId, MemoryStats, ProcessKey, PsiLine, PsiStats};
+
+    fn psi(avg10: f64) -> PsiStats {
+        let line = PsiLine {
+            avg10,
+            avg60: avg10,
+            avg300: avg10,
+            total: 0,
+        };
+        PsiStats {
+            some: line,
+            full: line,
+        }
+    }
+
+    fn cg(path: &str, cpu: f64, io: u64, mem: u64) -> CgroupSample {
+        CgroupSample {
+            path: CgroupPath::new(path),
+            read_bps: io,
+            write_bps: 0,
+            members: vec![ProcessKey {
+                pid: 100,
+                starttime: 1,
+            }],
+            cpu_pct: Some(cpu),
+            memory_current: Some(mem),
+        }
+    }
+
+    fn snapshot(memory: MemoryStats, cgroups: Vec<CgroupSample>, psi_avg: f64) -> Snapshot {
+        Snapshot {
+            collected_at_unix_ms: 0,
+            interval_ms: 500,
+            psi: psi(psi_avg),
+            cpu_pressure: None,
+            memory_pressure: None,
+            memory: Some(memory),
+            writeback: None,
+            devices: vec![DeviceRef {
+                id: DeviceId {
+                    major: 254,
+                    minor: 0,
+                },
+                name: Some("vda".to_string()),
+                mountpoints: vec!["/".to_string()],
+                rotational: Some(true),
+            }],
+            processes: Vec::new(),
+            cgroups,
+        }
+    }
+
+    fn mem(total_mb: u64, avail_mb: u64) -> MemoryStats {
+        MemoryStats {
+            total_kb: total_mb * 1024,
+            available_kb: avail_mb * 1024,
+            free_kb: avail_mb * 1024,
+            dirty_kb: 0,
+            writeback_kb: 0,
+            swap_total_kb: 0,
+            swap_free_kb: 0,
+        }
+    }
+
+    #[test]
+    fn extreme_protected_cgroup_gets_ceiling_on_triggered_dimensions() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.protected_cgroups
+            .push("/system.slice/example.service".to_string());
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        // A protected example.service is a CPU hog (180% > 80% of 2 cores) and IO hog
+        // (120 MiB/s >= 100 MiB/s); compile session is the non-protected offender.
+        let snap = snapshot(
+            mem(700, 40),
+            vec![
+                cg("/system.slice/example.service", 180.0, 120 << 20, 256 << 20),
+                cg("/user.slice/u/session.scope", 100.0, 10 << 20, 100 << 20),
+            ],
+            1.0,
+        );
+        policy.step(&snap, &cfg, t0, 2);
+        let step = policy.step(&snap, &cfg, t0 + std::time::Duration::from_millis(500), 2);
+        assert!(step.newly_engaged);
+        // example.service remains protected (cpu.weight / memory.low) ...
+        assert!(
+            step.protection
+                .iter()
+                .any(|p| p.cgroup.as_str() == "/system.slice/example.service")
+        );
+        // ... but also gets hard ceilings for CPU and I/O (not memory: memory_triggered
+        // threshold is 50% of MemTotal; 256 MiB < 350 MiB, so no memory cap).
+        let limit = step
+            .protected_limits
+            .iter()
+            .find(|p| p.cgroup.as_str() == "/system.slice/example.service")
+            .expect("example.service should get protected ceilings");
+        assert_eq!(limit.cpu_max, Some((100_000, 100_000))); // 0.5 × 2 cores
+        assert_eq!(limit.memory_high_bytes, None);
+        assert!(limit.io.is_some());
+        // compile session is still the normal offender.
+        assert!(
+            step.offenders
+                .iter()
+                .any(|o| o.cgroup.as_str() == "/user.slice/u/session.scope")
+        );
+        assert!(
+            !step
+                .offenders
+                .iter()
+                .any(|o| o.cgroup.as_str() == "/system.slice/example.service")
+        );
+    }
+
+    #[test]
+    fn extreme_protected_memory_hog_gets_memory_high_ceiling() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.protected_cgroups
+            .push("/system.slice/example.service".to_string());
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        // A protected example.service uses 400 MiB >= 50% of 700 MiB during memory pressure.
+        let snap = snapshot(
+            mem(700, 40),
+            vec![
+                cg("/system.slice/example.service", 5.0, 1 << 20, 400 << 20),
+                cg("/user.slice/u/session.scope", 100.0, 10 << 20, 100 << 20),
+            ],
+            1.0,
+        );
+        policy.step(&snap, &cfg, t0, 2);
+        let step = policy.step(&snap, &cfg, t0 + std::time::Duration::from_millis(500), 2);
+        assert!(step.newly_engaged);
+        let limit = step
+            .protected_limits
+            .iter()
+            .find(|p| p.cgroup.as_str() == "/system.slice/example.service")
+            .expect("example.service memory hog should get a ceiling");
+        assert_eq!(limit.cpu_max, None);
+        let expected = ((700u64 * 1024 * 1024) as f64 * 0.4) as u64; // 40% × MemTotal
+        assert!(limit.memory_high_bytes.unwrap() >= expected);
+        assert!(limit.memory_max_bytes.is_none());
+    }
+
+    #[test]
+    fn normal_protected_cgroup_gets_no_ceiling() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let snap = snapshot(
+            mem(700, 40),
+            vec![
+                cg("/system.slice/ssh.service", 1.0, 1 << 20, 8 << 20),
+                cg("/user.slice/u/session.scope", 100.0, 10 << 20, 100 << 20),
+            ],
+            1.0,
+        );
+        policy.step(&snap, &cfg, t0, 2);
+        let step = policy.step(&snap, &cfg, t0 + std::time::Duration::from_millis(500), 2);
+        assert!(step.newly_engaged);
+        assert!(step.protected_limits.is_empty());
+    }
+
+    #[test]
+    fn triggers_on_memory_headroom_and_caps_compile_session() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let now = Instant::now();
+        let snap = snapshot(
+            mem(700, 40),
+            vec![
+                cg(
+                    "/user.slice/user-0.slice/session-1.scope",
+                    190.0,
+                    20 << 20,
+                    150 << 20,
+                ),
+                cg("/system.slice/aliyun.service", 3.0, 30 << 20, 20 << 20),
+                cg("/system.slice/ssh.service", 1.0, 1 << 20, 8 << 20),
+                cg("/system.slice/idle.service", 0.2, 1 << 20, 100 << 20),
+            ],
+            1.0,
+        );
+
+        // First sample just counts.
+        let step = policy.step(&snap, &cfg, now, 2);
+        assert_eq!(step.state, SurvivalState::Idle);
+        assert!(!step.newly_engaged);
+
+        // Second sample triggers.
+        let step = policy.step(&snap, &cfg, now + std::time::Duration::from_millis(500), 2);
+        assert_eq!(step.state, SurvivalState::Active);
+        assert!(step.newly_engaged);
+        assert!(step.reasons.iter().any(|r| r.contains("mem_available")));
+        // Protected cgroups present, compile session + scanner selected, not ssh/idle/other.
+        assert!(
+            step.protection
+                .iter()
+                .any(|p| p.cgroup.as_str() == "/system.slice/ssh.service")
+        );
+        let offenders: Vec<&str> = step.offenders.iter().map(|o| o.cgroup.as_str()).collect();
+        assert!(offenders.contains(&"/user.slice/user-0.slice/session-1.scope"));
+        assert!(offenders.contains(&"/system.slice/aliyun.service"));
+        assert!(!offenders.iter().any(|p| p.contains("ssh.service")));
+        assert!(!offenders.iter().any(|p| p.contains("idle.service")));
+        // On 2 cores with reserve 1 and 2 offenders: 0.5 core each = 50000 usec.
+        for o in &step.offenders {
+            assert_eq!(o.cpu_quota_usec, 50_000);
+            assert_eq!(o.cpu_period_usec, 100_000);
+            assert!(o.memory_high_bytes >= cfg.offender_memory_min_bytes);
+            assert!(o.io.is_some());
+        }
+    }
+
+    #[test]
+    fn releases_after_low_pressure_and_cooldown() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let pressure = snapshot(
+            mem(700, 40),
+            vec![cg(
+                "/user.slice/u/session-heavy.scope",
+                150.0,
+                10 << 20,
+                128 << 20,
+            )],
+            50.0,
+        );
+        let calm = snapshot(mem(700, 400), vec![], 0.0);
+
+        policy.step(&pressure, &cfg, t0, 2);
+        let step = policy.step(
+            &pressure,
+            &cfg,
+            t0 + std::time::Duration::from_millis(500),
+            2,
+        );
+        assert_eq!(step.state, SurvivalState::Active);
+
+        let mut t = t0 + std::time::Duration::from_secs(1);
+        let mut released = false;
+        for _ in 0..20 {
+            t += std::time::Duration::from_millis(500);
+            let step = policy.step(&calm, &cfg, t, 2);
+            if step.released {
+                released = true;
+                assert_eq!(step.state, SurvivalState::Idle);
+                break;
+            }
+        }
+        assert!(
+            released,
+            "guard should release after calm period + cooldown"
+        );
+    }
+
+    #[test]
+    fn releases_even_if_memory_psi_stays_high_after_caps() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let mut pressure = snapshot(
+            mem(700, 40),
+            vec![cg(
+                "/user.slice/u/session-heavy.scope",
+                150.0,
+                10 << 20,
+                128 << 20,
+            )],
+            50.0,
+        );
+        pressure.memory_pressure = Some(psi(95.0));
+        let mut recovered = snapshot(mem(700, 180), vec![], 0.0);
+        recovered.memory_pressure = Some(psi(99.0)); // inflated by memory.high throttling
+
+        policy.step(&pressure, &cfg, t0, 2);
+        let step = policy.step(
+            &pressure,
+            &cfg,
+            t0 + std::time::Duration::from_millis(500),
+            2,
+        );
+        assert_eq!(step.state, SurvivalState::Active);
+
+        let mut t = t0 + std::time::Duration::from_secs(1);
+        let mut released = false;
+        for _ in 0..30 {
+            t += std::time::Duration::from_millis(500);
+            let step = policy.step(&recovered, &cfg, t, 2);
+            if step.released {
+                released = true;
+                break;
+            }
+        }
+        assert!(
+            released,
+            "inflated global memory PSI must not block release"
+        );
+    }
+
+    #[test]
+    fn rearm_delay_prevents_immediate_reengage() {
+        let cfg = SurvivalConfig {
+            cooldown_secs: 1,
+            release_samples: 2,
+            rearm_secs: 10,
+            ..SurvivalConfig::default()
+        };
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let pressure = snapshot(
+            mem(700, 40),
+            vec![cg(
+                "/user.slice/u/session-heavy.scope",
+                150.0,
+                10 << 20,
+                128 << 20,
+            )],
+            0.0,
+        );
+        let calm = snapshot(mem(700, 300), vec![], 0.0);
+
+        policy.step(&pressure, &cfg, t0, 2);
+        let step = policy.step(
+            &pressure,
+            &cfg,
+            t0 + std::time::Duration::from_millis(500),
+            2,
+        );
+        assert_eq!(step.state, SurvivalState::Active);
+
+        let mut t = t0 + std::time::Duration::from_secs(1);
+        let mut released = false;
+        for _ in 0..10 {
+            t += std::time::Duration::from_millis(500);
+            if policy.step(&calm, &cfg, t, 2).released {
+                released = true;
+                break;
+            }
+        }
+        assert!(released);
+
+        // Pressure returns 1s after release: still inside rearm window.
+        t += std::time::Duration::from_secs(1);
+        for _ in 0..4 {
+            t += std::time::Duration::from_millis(500);
+            let step = policy.step(&pressure, &cfg, t, 2);
+            assert_eq!(
+                step.state,
+                SurvivalState::Idle,
+                "must stay idle during rearm"
+            );
+        }
+        // After rearm_secs it can engage again.
+        t += std::time::Duration::from_secs(11);
+        let mut engaged = false;
+        for _ in 0..4 {
+            t += std::time::Duration::from_millis(500);
+            if policy.step(&pressure, &cfg, t, 2).newly_engaged {
+                engaged = true;
+                break;
+            }
+        }
+        assert!(
+            engaged,
+            "guard should be able to re-engage after rearm_secs"
+        );
+    }
+
+    #[test]
+    fn cpu_pressure_alone_can_trigger() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let now = Instant::now();
+        let mut snap = snapshot(
+            mem(700, 500),
+            vec![cg(
+                "/user.slice/u/session-heavy.scope",
+                150.0,
+                10 << 20,
+                128 << 20,
+            )],
+            0.0,
+        );
+        snap.cpu_pressure = Some(psi(80.0));
+        policy.step(&snap, &cfg, now, 2);
+        let step = policy.step(&snap, &cfg, now + std::time::Duration::from_millis(500), 2);
+        assert!(step.newly_engaged);
+        assert!(step.reasons.iter().any(|r| r.contains("psi_cpu")));
+    }
+
+    #[test]
+    fn no_trigger_when_idle() {
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let now = Instant::now();
+        let calm = snapshot(mem(700, 400), vec![], 0.0);
+        for i in 0..10 {
+            let step = policy.step(
+                &calm,
+                &cfg,
+                now + std::time::Duration::from_millis(i * 500),
+                2,
+            );
+            assert_eq!(step.state, SurvivalState::Idle);
+        }
+    }
+
+    #[test]
+    fn controller_ancestors_cover_root_to_parent() {
+        assert_eq!(
+            controller_ancestors("/user.slice/user-0.slice/session-1.scope"),
+            vec![
+                "/".to_string(),
+                "/user.slice".to_string(),
+                "/user.slice/user-0.slice".to_string(),
+            ]
+        );
+        assert_eq!(
+            controller_ancestors("/system.slice/ssh.service"),
+            vec!["/".to_string(), "/system.slice".to_string()]
+        );
+        assert_eq!(controller_ancestors("/foo"), vec!["/".to_string()]);
+    }
+
+    #[test]
+    fn cap_helpers_keep_stricter_values() {
+        assert_eq!(
+            cap_cpu_max("max 100000", 100_000, 100_000),
+            Some("100000 100000".to_string())
+        );
+        assert_eq!(cap_cpu_max("50000 100000", 100_000, 100_000), None);
+        assert_eq!(
+            cap_cpu_max("200000 100000", 100_000, 100_000),
+            Some("100000 100000".to_string())
+        );
+        assert_eq!(cap_memory_value("max", 1000), Some("1000".to_string()));
+        assert_eq!(cap_memory_value("500", 1000), None);
+        assert_eq!(cap_memory_value("2000", 1000), Some("1000".to_string()));
+    }
+
+    #[test]
+    fn build_io_max_preserves_other_devices() {
+        let devs = vec![
+            DeviceRef {
+                id: "254:0".parse().unwrap(),
+                name: Some("vda".to_string()),
+                mountpoints: vec!["/".to_string()],
+                rotational: Some(true),
+            },
+            DeviceRef {
+                id: "8:1".parse().unwrap(),
+                name: None,
+                mountpoints: vec![],
+                rotational: None,
+            },
+        ];
+        let io = IoLimitSpec {
+            read_bps: 100,
+            write_bps: 200,
+            read_iops: 300,
+            write_iops: 400,
+        };
+        let original = "8:1 rbps=1 wbps=2 riops=3 wiops=4\n";
+        let built = build_io_max(original, &devs, &io);
+        assert!(built.contains("254:0 rbps=100 wbps=200 riops=300 wiops=400"));
+        assert!(built.contains("8:1 rbps=100 wbps=200 riops=300 wiops=400"));
+        assert_eq!(build_io_max("", &[], &io), "");
+    }
+
+    #[test]
+    fn default_config_enables_survival_guard() {
+        let cfg = Config::default();
+        assert!(cfg.survival.enabled);
+        assert_eq!(cfg.tick_interval(), std::time::Duration::from_millis(500));
+    }
+}

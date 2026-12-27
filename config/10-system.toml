@@ -26,6 +26,8 @@ critical_processes = [
 ]
 
 [survival]
+# 采样周期（毫秒）：1000 平衡响应速度与 CPU 开销；需要更快触发可降到 500。
+sample_ms = 1000
 # 保活模式的关键 cgroup（只调高 cpu.weight / memory.low，不被当作普通 offender）
 protected_cgroups = [
   "/system.slice/ssh.service",

@@ -244,7 +244,7 @@ floor_write_iops = 300
 [survival]
 # 多资源保活守护（真实模式下启用；--dry-run 只输出决策不写 cgroup）
 enabled = true
-sample_ms = 500                    # daemon tick = min(monitor.interval_ms, sample_ms)
+sample_ms = 1000                   # daemon tick = min(monitor.interval_ms, sample_ms)；1000 平衡响应与开销（默认），500 响应更快但 CPU 约翻倍
 mem_available_min_ratio = 0.10     # MemAvailable 余量低于 10%×MemTotal 触发（主信号）
 mem_available_min_bytes = 134217728 # 或低于 128 MiB
 mem_pressure_high = 10.0           # 仅 /proc/meminfo 不可用时的内存 PSI fallback（%）

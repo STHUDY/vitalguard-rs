@@ -64,7 +64,9 @@ impl Default for SurvivalConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            sample_ms: 500,
+            // 1000ms balances fast memory-headroom reaction with low idle CPU;
+            // lower it (e.g. 500ms) if you need ~1s trigger latency instead of ~2s.
+            sample_ms: 1000,
             mem_available_min_ratio: 0.10,
             mem_available_min_bytes: 128 * MIB,
             mem_pressure_high: 10.0,

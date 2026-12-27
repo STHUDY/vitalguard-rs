@@ -2002,6 +2002,6 @@ mod tests {
     fn default_config_enables_survival_guard() {
         let cfg = Config::default();
         assert!(cfg.survival.enabled);
-        assert_eq!(cfg.tick_interval(), std::time::Duration::from_millis(500));
+        assert_eq!(cfg.tick_interval(), std::time::Duration::from_millis(1000));
     }
 }

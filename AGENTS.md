@@ -42,6 +42,7 @@ src/
 - `README.md`：面向普通用户的简化介绍、安装与快速使用
 - `docs/overview.md`：项目详细介绍（背景、核心能力、已实现/规划、安全说明）
 - `docs/install.md`：安装包内容、安装后文件清单、运行时文件、彻底卸载与清理
+- `docs/performance.md`：常驻性能开销实测、评价与优化建议
 - `docs/architecture.md`：模块划分、数据流、运行时模型
 - `docs/design.md`：关键机制细节（PSI、cgroup v2、`io.max`、systemd 迁移、状态机）
 - `docs/cli.md`：CLI、配置项、IPC 协议、systemd unit 示例

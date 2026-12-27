@@ -71,5 +71,6 @@
 - [design.md](design.md)：PSI、cgroup v2、保活状态机、执行层与安全回滚的详细设计
 - [cli.md](cli.md)：命令、配置项、语言包与 systemd unit
 - [install.md](install.md)：安装包内容、安装后创建的文件、卸载与彻底清理
+- [performance.md](performance.md)：常驻性能开销实测、评价与优化建议
 - [development.md](development.md)：构建、测试、打包与排障
 - [roadmap.md](roadmap.md)：里程碑与后续计划

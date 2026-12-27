@@ -107,6 +107,7 @@ vitalguard-rs/
 │   ├── README.md
 │   ├── overview.md              # 项目介绍（功能、现状、安全）
 │   ├── install.md               # 安装文件清单与卸载清理
+│   ├── performance.md           # 性能开销实测、评价与优化建议
 │   ├── architecture.md          # 本文
 │   ├── design.md
 │   ├── cli.md

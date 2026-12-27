@@ -6,6 +6,7 @@
 |---|---|---|
 | [overview.md](overview.md) | 项目介绍：背景、核心能力、已实现与规划中的功能、安全说明 | 已实现部分同步更新 |
 | [install.md](install.md) | 安装包格式、安装后创建的文件、运行时文件、彻底卸载与清理 | 与打包脚本同步 |
+| [performance.md](performance.md) | 常驻性能开销：实测数据、开销来源、评价与优化建议 | 与当前实现同步 |
 | [architecture.md](architecture.md) | 总体架构、模块职责、数据流、运行时模型、目录结构 | 设计稿 |
 | [design.md](design.md) | 详细设计：PSI 监控、分类保护、策略状态机、cgroup v2 执行、**多资源保活模式（4.4）**、systemd 进程隔离、安全回滚、可选增强 | 设计稿 + 保活 MVP 已实现 |
 | [cli.md](cli.md) | CLI 命令、配置项、IPC 协议、systemd unit | 设计稿 |
@@ -20,7 +21,8 @@
 4. [architecture.md](architecture.md)：建立模块边界与数据流的整体印象。
 5. [design.md](design.md)：理解为什么选 cgroup v2 `io.max`、如何保护关键进程、状态机如何避免抖动。
 6. [cli.md](cli.md)：接口、配置和部署形态。
-7. [development.md](development.md) 与 [roadmap.md](roadmap.md)：如何验证、打包与后续计划。
+7. [performance.md](performance.md)：性能开销实测、评价与优化方向。
+8. [development.md](development.md) 与 [roadmap.md](roadmap.md)：如何验证、打包与后续计划。
 
 ## 术语
 

@@ -105,6 +105,7 @@ sudo dnf remove vitalguard-rs         # Fedora / RHEL / Rocky / openSUSE
 
 - [docs/overview.md](docs/overview.md) —— 项目详细介绍：它是什么、怎么工作、能做什么、目前做到哪一步
 - [docs/install.md](docs/install.md) —— 安装包内容、安装后创建的文件、彻底卸载与清理
+- [docs/performance.md](docs/performance.md) —— 运行时的资源开销、评价与降低开销的方法
 - [docs/architecture.md](docs/architecture.md) —— 程序结构与模块划分
 - [docs/design.md](docs/design.md) —— 详细设计（监控、保护、限制与恢复）
 - [docs/cli.md](docs/cli.md) —— 命令、配置项与系统服务说明

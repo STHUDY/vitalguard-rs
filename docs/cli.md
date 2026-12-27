@@ -25,7 +25,7 @@ Commands:
 
 全局选项：
 
-- `-c, --config <PATH>...`：配置文件或**目录**路径，可一次传多个（`-c config/10-system.toml config/20-desktop.toml`、`-c config`、`-c config extra.toml`）或重复 `-c`；目录展开为其中第一层 `*.toml`（非递归、按文件名升序，忽略其他文件；无 `.toml` 报错）；全部按顺序合并（表递归合并、数组拼接 append、标量后者覆盖）。未传 `-c` 时若 `/etc/vitalguard-rs/config.toml` 存在则加载该文件，否则使用内置标量默认值且**保护名单为空**（代码中不内置任何进程名单）。
+- `-c, --config <PATH>...`：配置文件或**目录**路径，可一次传多个（`-c config/10-system.toml config/20-desktop.toml`、`-c config`、`-c config extra.toml`）或重复 `-c`；目录展开为其中第一层 `*.toml`（非递归、按文件名升序，忽略其他文件；无 `.toml` 报错）；全部按顺序合并（表递归合并、数组拼接 append、标量后者覆盖）。未传 `-c` 时优先加载 `/etc/vitalguard-rs/config.toml`（若存在）；否则若 `/etc/vitalguard-rs/` 目录存在则加载其中全部 `*.toml`（适合随包安装的多份基础配置，新增文件也会自动加载）；目录不存在或为空时使用内置标量默认值且**保护名单为空**（代码中不内置任何进程名单）。
 - `--lang <LANG>`：用户界面语言（`auto` | `en` | `zh-CN`；`auto` 时按系统环境检测）
 - `--socket <PATH>`（覆盖 socket 路径，规划中）
 - `--json`（机器可读输出，适用于 `status`/`doctor`；字段名保持稳定英文）
@@ -126,7 +126,7 @@ vitalguard-rs top [--interval 1] [--once] [--sort read|write|total] [--json]
 - 仓库 `config/` 目录随附可组合的示例配置：`10-system.toml`（系统/SSH 关键进程与默认保护 cgroup）、`20-desktop.toml`（桌面 UI 关键进程）。
 - 合并规则：**表递归合并**（`[survival]`、`[priority.classes.*]` 可分散多个文件）；**数组按顺序拼接（append）**（`critical_processes`、`protected_cgroups`、`exclude_cgroups`、`[[priority.rules]]` 等可分散多个文件）；**标量后者覆盖前者（last wins）**。数组只会追加，不能在后续文件删除前面文件的条目。
 - `-c` 指定的路径可为文件或目录：目录展开为其中 `*.toml`（非递归、按文件名升序；空目录报错）；路径不存在报错；文件与目录可混合/重复传入；合并后再反序列化（未知字段报错）并整体校验。
-- 未传 `-c` 时默认读取 `/etc/vitalguard-rs/config.toml`（若存在）；若不存在则使用内置标量默认值，**关键进程与受保护 cgroup 名单为空**——代码中不写死任何默认进程；请通过配置文件提供名单。
+- 未传 `-c` 时：若 `/etc/vitalguard-rs/config.toml` 存在则读取它；否则若 `/etc/vitalguard-rs/` 目录存在则加载其中全部 `*.toml`（按文件名升序合并，随包安装的 `10-system.toml`/`20-desktop.toml` 即通过此方式自动生效，新增 `*.toml` 无须改启动参数）；目录不存在或为空时使用内置标量默认值，**关键进程与受保护 cgroup 名单为空**——代码中不写死任何默认进程。
 
 ```bash
 # 加载整个配置目录（自动展开 *.toml 并按文件名排序合并）
@@ -356,7 +356,7 @@ ConditionPathExists=/sys/fs/cgroup/cgroup.controllers
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/vitalguard-rs -c /etc/vitalguard-rs/10-system.toml /etc/vitalguard-rs/20-desktop.toml daemon --foreground
+ExecStart=/usr/bin/vitalguard-rs -c /etc/vitalguard-rs daemon --foreground
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=10

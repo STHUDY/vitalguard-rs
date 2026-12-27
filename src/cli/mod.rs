@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cli::doctor::CheckResult;
 use crate::collector::Collector;
-use crate::config::{Config, DEFAULT_CONFIG_PATH};
+use crate::config::{Config, DEFAULT_CONFIG_DIR, DEFAULT_CONFIG_PATH};
 use crate::core::classifier::Classifier;
 use crate::core::error::ConfigError;
 use crate::core::model::{
@@ -168,7 +168,9 @@ pub fn run() -> ExitCode {
 }
 
 /// 加载配置：`-c/--config` 可传多个文件（按顺序合并，全部必须存在）；
-/// 未传 `-c` 时若默认路径存在则加载单个默认文件，否则使用内置标量默认值（保护名单为空）。
+/// 未传 `-c` 时优先加载 `/etc/vitalguard-rs/config.toml`（若存在），
+/// 否则若 `/etc/vitalguard-rs/` 目录存在则加载其中所有 `*.toml`，
+/// 否则使用内置标量默认值（保护名单为空）。
 fn load_config(cli_configs: &[PathBuf]) -> Result<LoadedConfig, ConfigError> {
     if !cli_configs.is_empty() {
         // `-c` 参数可为文件或目录；目录展开为其中 *.toml（按文件名升序）。
@@ -184,18 +186,33 @@ fn load_config(cli_configs: &[PathBuf]) -> Result<LoadedConfig, ConfigError> {
     if default_path.exists() {
         let files = Config::expand_paths(std::slice::from_ref(&default_path))?;
         let cfg = Config::load_files(&files)?;
-        Ok(LoadedConfig {
+        return Ok(LoadedConfig {
             cfg,
             paths: files,
             source: ConfigSource::File,
-        })
-    } else {
-        Ok(LoadedConfig {
-            cfg: Config::default(),
-            paths: vec![default_path],
-            source: ConfigSource::DefaultsMissing,
-        })
+        });
     }
+    let default_dir = PathBuf::from(DEFAULT_CONFIG_DIR);
+    if default_dir.is_dir() {
+        match Config::expand_paths(std::slice::from_ref(&default_dir)) {
+            Ok(files) => {
+                let cfg = Config::load_files(&files)?;
+                return Ok(LoadedConfig {
+                    cfg,
+                    paths: files,
+                    source: ConfigSource::File,
+                });
+            }
+            // Empty directory: keep the "defaults missing" diagnostic.
+            Err(ConfigError::Invalid(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(LoadedConfig {
+        cfg: Config::default(),
+        paths: vec![default_path],
+        source: ConfigSource::DefaultsMissing,
+    })
 }
 
 /// 解析有效日志级别（CLI 覆盖配置）。

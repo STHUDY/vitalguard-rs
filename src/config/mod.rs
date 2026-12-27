@@ -12,6 +12,7 @@ use crate::core::error::ConfigError;
 use crate::core::model::DeviceId;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/vitalguard-rs/config.toml";
+pub const DEFAULT_CONFIG_DIR: &str = "/etc/vitalguard-rs";
 pub const DEFAULT_SOCKET_PATH: &str = "/run/vitalguard-rs.sock";
 pub const DEFAULT_STATE_DIR: &str = "/run/vitalguard-rs";
 

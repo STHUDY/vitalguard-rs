@@ -6,7 +6,7 @@ ConditionPathExists=/sys/fs/cgroup/cgroup.controllers
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/vitalguard-rs -c /etc/vitalguard-rs/10-system.toml /etc/vitalguard-rs/20-desktop.toml daemon --foreground
+ExecStart=/usr/bin/vitalguard-rs -c /etc/vitalguard-rs daemon --foreground
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=10

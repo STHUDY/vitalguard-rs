@@ -68,8 +68,8 @@ vitalguard-rs status --dry-run
 # 3. 试运行后台保护（只看不做，不会改动系统）
 sudo vitalguard-rs -c /etc/vitalguard-rs/10-system.toml /etc/vitalguard-rs/20-desktop.toml daemon --foreground --dry-run
 
-# 4. 确认没问题后启动后台保护（系统安装包会在安装/升级时自动设为开机启动）
-sudo systemctl start vitalguard-rs
+# 4. 系统安装包会在安装/升级时自动设为开机启动并启动服务；如需手动重启：
+sudo systemctl restart vitalguard-rs
 ```
 
 > 使用普通压缩包时，把第 3 步中的配置路径换成解压目录里的 `config/10-system.toml config/20-desktop.toml`，或在解压目录中直接运行 `./vitalguard-rs --help` 查看用法。

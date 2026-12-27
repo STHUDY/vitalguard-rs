@@ -372,7 +372,7 @@ TimeoutStopSec=10
 WantedBy=multi-user.target
 ```
 
-安装包（Arch/deb/rpm）在安装或升级时会自动执行 `systemctl enable vitalguard-rs.service` 设置开机自启，但不会自动启动服务；确认配置后手动 `sudo systemctl start vitalguard-rs`。打包方式见 `scripts/package.sh` 与 [development.md](development.md) 2.1。
+安装包（Arch/deb/rpm）在安装或升级时会自动执行 `systemctl enable vitalguard-rs.service` 设置开机自启，并根据当前状态自动 `restart`（已运行）或 `start`（未运行）；可用 `systemctl status vitalguard-rs` 确认。打包方式见 `scripts/package.sh` 与 [development.md](development.md) 2.1。
 
 ## 5. 日志
 

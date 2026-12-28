@@ -6,12 +6,10 @@
     eventTone,
     formatClock,
     formatDateTime,
-    formatRelative,
   } from "./format";
   import type { HistoryEvent, HistoryRecord, HistorySample, RuntimeStatus } from "./types";
 
   export let history: HistoryRecord[];
-  export let now: number;
   export let socketPath: string;
   export let status: RuntimeStatus | null;
 
@@ -36,7 +34,7 @@
   $: latestTs = history.length
     ? history.reduce((max, r) => Math.max(max, r.ts), 0)
     : 0;
-  $: referenceTs = latestTs || now;
+  $: referenceTs = latestTs;
   function inRange(ts: number): boolean {
     return rangeMs === null || ts >= referenceTs - rangeMs;
   }
@@ -372,7 +370,7 @@
                 <div class="event-top">
                   <span class="event-title">{eventLabel(event.event)}</span>
                   <span class="event-time">
-                    {formatDateTime(event.ts)} · {formatClock(event.ts)}（{formatRelative(event.ts, now)}）
+                    {formatDateTime(event.ts)} · {formatClock(event.ts)}
                   </span>
                 </div>
                 {#if event.reasons?.length}

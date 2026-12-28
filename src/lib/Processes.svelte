@@ -277,7 +277,7 @@
         <div class="empty-inline">GUI 还没有选择任何保活进程；可以在下方列表中勾选，或输入自定义规则。</div>
       {:else}
         <div class="chips" style="margin-top: 12px">
-          {#each selectedList as pattern}
+          {#each selectedList as pattern (pattern)}
             <span class="chip cyan mono">
               {pattern}
               <button
@@ -333,7 +333,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each groups as group}
+              {#each groups as group (group.comm)}
                 <tr
                   class:selected-row={selected.has(group.comm)}
                   class="clickable-row"
@@ -381,7 +381,7 @@
         <div class="empty-inline">没有额外的只读基础规则</div>
       {:else}
         <div class="chips" style="margin-top: 4px; max-height: 180px; overflow-y: auto">
-          {#each basePatterns as pattern}
+          {#each basePatterns as pattern (pattern)}
             <span class="chip mono">{pattern}</span>
           {/each}
         </div>

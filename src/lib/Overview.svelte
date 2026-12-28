@@ -167,7 +167,7 @@
           </div>
         </div>
         <div class="pressure-list">
-          {#each clusters as item}
+          {#each clusters as item (item.label)}
             <div class="pressure-row">
               <div class="pressure-head">
                 <span>{item.label}</span>
@@ -234,7 +234,7 @@
         <div class="empty-inline">暂无历史事件（守护进程启动、触发保活、释放限制时会自动记录）</div>
       {:else}
         <div class="event-list">
-          {#each recentEvents as event}
+          {#each recentEvents as event (event.ts + event.event)}
             <div class="event-row">
               <span class={`event-dot ${eventTone(event.event)}`}></span>
               <div class="event-body">

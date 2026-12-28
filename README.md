@@ -57,3 +57,20 @@ cargo run --manifest-path src-tauri/Cargo.toml
 ## 许可
 
 Apache License 2.0，见 [LICENSE](LICENSE)。
+
+## Wayland / 性能排障
+
+GUI 基于 Tauri 2 + WebKitGTK，默认跟随系统的 `GDK_BACKEND`（KDE Wayland 下通常优先 Wayland）。如果出现界面卡顿、花屏或 `GTK failed to initialize GL` 警告，可以尝试以下启动方式：
+
+```bash
+# 禁用 WebKit DMABUF 渲染（NVIDIA + Wayland 上常见卡顿/白屏问题）
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./vitalguard-rs-gui
+
+# 或改用 XWayland
+GDK_BACKEND=x11 ./vitalguard-rs-gui
+
+# 仍卡顿时强制禁用 WebKit 合成加速
+WEBKIT_DISABLE_COMPOSITING_MODE=1 ./vitalguard-rs-gui
+```
+
+界面侧已移除开销较高的实时毛玻璃（backdrop-filter），并且只在对应页面可见时轮询历史/进程列表。

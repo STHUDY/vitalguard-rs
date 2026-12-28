@@ -39,7 +39,7 @@
   }
 
   async function refreshHistory() {
-    const result = await fetchHistory(8000);
+    const result = await fetchHistory(4000);
     historyEnvelope = result;
     history = result.records;
   }
@@ -60,11 +60,26 @@
     }
   }
 
+  function selectTab(next: Tab) {
+    tab = next;
+    if (next === "processes") refreshProcesses();
+    if (next === "history") refreshHistory();
+  }
+
   onMount(() => {
     refreshAll();
-    statusTimer = window.setInterval(refreshStatus, 1000);
-    historyTimer = window.setInterval(refreshHistory, 5000);
-    processTimer = window.setInterval(refreshProcesses, 5000);
+    statusTimer = window.setInterval(() => {
+      if (!document.hidden) refreshStatus();
+    }, 1000);
+    // History/process lists are only polled while their page is visible; this
+    // avoids large JSON payload reparses and unnecessary redraws on slow
+    // software-rendered WebKitGTK.
+    historyTimer = window.setInterval(() => {
+      if (!document.hidden && tab === "history") refreshHistory();
+    }, 10000);
+    processTimer = window.setInterval(() => {
+      if (!document.hidden && tab === "processes") refreshProcesses();
+    }, 10000);
     clockTimer = window.setInterval(() => (now = Date.now()), 1000);
     return () => {
       window.clearInterval(statusTimer);
@@ -128,7 +143,7 @@
         <button
           class:active={tab === item.id}
           class="nav-item"
-          on:click={() => (tab = item.id)}
+          on:click={() => selectTab(item.id)}
         >
           <span class="nav-icon" aria-hidden="true">
             {#if item.id === "overview"}
@@ -229,7 +244,7 @@
         {:else if tab === "processes"}
           <Processes {status} {processes} onSaved={refreshAll} />
         {:else}
-          <History {history} {now} socketPath={statusPath} {status} />
+          <History {history} socketPath={statusPath} {status} />
         {/if}
       </main>
     {/if}

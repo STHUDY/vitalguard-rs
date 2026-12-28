@@ -8,19 +8,64 @@ use crate::core::model::{
     ProcessSample, Snapshot,
 };
 
-/// Wildcard matching supporting `*` (any sequence) and `?` (one character).
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+/// Precompiled wildcard pattern supporting `*` (any sequence) and `?` (one character).
+///
+/// Literal patterns avoid all allocations; ASCII wildcard patterns use a
+/// byte-level matcher; non-ASCII wildcard patterns fall back to char matching.
+#[derive(Debug, Clone)]
+struct GlobPattern {
+    kind: GlobKind,
+}
+
+#[derive(Debug, Clone)]
+enum GlobKind {
+    Literal(String),
+    Wildcard {
+        chars: Vec<char>,
+        ascii: Option<Vec<u8>>,
+    },
+}
+
+impl GlobPattern {
+    fn new(pattern: &str) -> Self {
+        if pattern.contains('*') || pattern.contains('?') {
+            let chars: Vec<char> = pattern.chars().collect();
+            let ascii = pattern.is_ascii().then(|| pattern.as_bytes().to_vec());
+            Self {
+                kind: GlobKind::Wildcard { chars, ascii },
+            }
+        } else {
+            Self {
+                kind: GlobKind::Literal(pattern.to_string()),
+            }
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        match &self.kind {
+            GlobKind::Literal(literal) => literal == text,
+            GlobKind::Wildcard { chars, ascii } => {
+                if let Some(pattern) = ascii
+                    && text.is_ascii()
+                {
+                    return glob_match_bytes(pattern, text.as_bytes());
+                }
+                glob_match_chars(chars, text)
+            }
+        }
+    }
+}
+
+fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<usize> = None;
     let mut star_ti = 0usize;
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
             star = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -32,16 +77,82 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < pattern.len() && pattern[pi] == b'*' {
         pi += 1;
     }
-    pi == p.len()
+    pi == pattern.len()
+}
+
+fn glob_match_chars(pattern: &[char], text: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(si) = star {
+            pi = si + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+/// Wildcard matching supporting `*` (any sequence) and `?` (one character).
+/// Kept as a public convenience API; internal matching uses precompiled patterns.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    GlobPattern::new(pattern).matches(text)
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    class: String,
+    comm: Vec<GlobPattern>,
+    exe: Vec<GlobPattern>,
+    cgroup_prefix: Option<CgroupPath>,
+    uid: Option<u32>,
+}
+
+impl CompiledRule {
+    fn from_config(rule: &PriorityRule) -> Self {
+        Self {
+            class: rule.class.clone(),
+            comm: rule
+                .comm
+                .iter()
+                .map(|pattern| GlobPattern::new(pattern))
+                .collect(),
+            exe: rule
+                .exe
+                .iter()
+                .map(|pattern| GlobPattern::new(pattern))
+                .collect(),
+            cgroup_prefix: rule
+                .cgroup_prefix
+                .as_ref()
+                .map(|p| CgroupPath::new(p.as_str())),
+            uid: rule.uid,
+        }
+    }
 }
 
 /// 分类器：由配置解析出的关键进程模式、规则表、类 rank 与显式保护 cgroup。
 pub struct Classifier {
-    critical_patterns: Vec<String>,
-    rules: Vec<PriorityRule>,
+    critical_patterns: Vec<GlobPattern>,
+    rules: Vec<CompiledRule>,
     ranks: BTreeMap<String, u16>,
     default_class: String,
     protect_class: String,
@@ -51,11 +162,21 @@ pub struct Classifier {
 impl Classifier {
     /// 从配置构建分类器；关键进程名单全部来自配置文件（代码中无内置默认进程）。
     pub fn from_config(cfg: &Config) -> Self {
-        let critical_patterns = cfg.protection.critical_processes.clone();
+        let critical_patterns = cfg
+            .protection
+            .critical_processes
+            .iter()
+            .map(|pattern| GlobPattern::new(pattern))
+            .collect();
 
         Self {
             critical_patterns,
-            rules: cfg.priority.rules.clone(),
+            rules: cfg
+                .priority
+                .rules
+                .iter()
+                .map(CompiledRule::from_config)
+                .collect(),
             ranks: cfg.resolved_class_ranks(),
             default_class: cfg.priority.default_class.clone(),
             protect_class: cfg.priority.protect_class.clone(),
@@ -230,26 +351,26 @@ fn basename(path: &str) -> &str {
 
 /// Match a `comm`-style pattern against the process name.
 ///
-/// `/proc/<pid>/comm` is truncated to 15 bytes by the kernel, so we also match
-/// the basename of `exe` and `argv[0]` to support untruncated patterns.
-fn matches_program(pattern: &str, proc: &ProcessSample) -> bool {
-    if glob_match(pattern, &proc.comm) {
+/// `/proc/<pid>/comm` is truncated to 15 bytes by the kernel, so the basename
+/// of `exe` and `argv[0]` are also matched to support untruncated patterns.
+fn matches_program(pattern: &GlobPattern, proc: &ProcessSample) -> bool {
+    if pattern.matches(&proc.comm) {
         return true;
     }
     if let Some(exe) = &proc.exe
-        && (glob_match(pattern, exe) || glob_match(pattern, basename(exe)))
+        && (pattern.matches(exe) || pattern.matches(basename(exe)))
     {
         return true;
     }
     if let Some(argv0) = proc.cmdline.first()
-        && (glob_match(pattern, argv0) || glob_match(pattern, basename(argv0)))
+        && (pattern.matches(argv0) || pattern.matches(basename(argv0)))
     {
         return true;
     }
     false
 }
 
-fn rule_matches(rule: &PriorityRule, proc: &ProcessSample) -> bool {
+fn rule_matches(rule: &CompiledRule, proc: &ProcessSample) -> bool {
     if !rule.comm.is_empty()
         && !rule
             .comm
@@ -263,20 +384,19 @@ fn rule_matches(rule: &PriorityRule, proc: &ProcessSample) -> bool {
         let exe_match = proc
             .exe
             .as_ref()
-            .is_some_and(|exe| rule.exe.iter().any(|pattern| glob_match(pattern, exe)))
+            .is_some_and(|exe| rule.exe.iter().any(|pattern| pattern.matches(exe)))
             || proc.cmdline.first().is_some_and(|argv0| {
-                argv0.starts_with('/') && rule.exe.iter().any(|pattern| glob_match(pattern, argv0))
+                argv0.starts_with('/') && rule.exe.iter().any(|pattern| pattern.matches(argv0))
             });
         if !exe_match {
             return false;
         }
     }
 
-    if let Some(prefix) = &rule.cgroup_prefix {
-        let prefix = CgroupPath::new(prefix.as_str());
-        if !proc.cgroup.is_same_or_descendant_of(&prefix) {
-            return false;
-        }
+    if let Some(prefix) = &rule.cgroup_prefix
+        && !proc.cgroup.is_same_or_descendant_of(prefix)
+    {
+        return false;
     }
 
     if let Some(uid) = rule.uid
@@ -383,6 +503,9 @@ mod tests {
         assert!(glob_match("a*b*c", "axxbyyc"));
         assert!(!glob_match("a*b*c", "axxbyy"));
         assert!(glob_match("", ""));
+        assert!(glob_match("进程*", "进程管理器"));
+        assert!(glob_match("a?c", "a中c"));
+        assert!(!glob_match("a?c", "a中中c"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::core::classifier::Classifier;
 use crate::core::model::{Classification, DeviceRef, ProcessKind, Snapshot, format_rate};
 use crate::guard::survival::{
     IoLimitSpec, OffenderSpec, ProtectedLimitSpec, ProtectionSpec, SurvivalActuator,
-    SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
+    SurvivalPolicy, SurvivalState, SurvivalStep, online_cores, pressure_detected,
 };
 use crate::gui_config;
 use crate::ipc::{IpcServer, IpcState};
@@ -27,6 +27,13 @@ use crate::telemetry::{
     ProtectionStatus, RuntimeStatus, STATUS_SCHEMA_VERSION, SurvivalStatus, SystemStatus,
     now_unix_ms,
 };
+
+/// High-frequency global pressure probe interval used while survival guard is enabled.
+const FAST_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+/// Full snapshot refresh interval while idle (also keeps GUI/history reasonably fresh).
+const IDLE_FULL_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum interval between fast-probe error warnings.
+const PROBE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 /// daemon 子命令的运行选项。
@@ -157,7 +164,14 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         "vitalguard-rs daemon starting"
     );
 
-    let mut next_tick = Instant::now();
+    let full_interval = interval;
+    let fast_interval = FAST_PROBE_INTERVAL.min(full_interval);
+    let adaptive = cfg.survival.enabled;
+    let mut next_fast = Instant::now();
+    let mut next_full_due = Instant::now();
+    let mut last_full_scan: Option<Instant> = None;
+    let mut idle_pressure_active = false;
+    let mut last_probe_error_log: Option<Instant> = None;
     let mut last_active_targets: Option<Vec<String>> = None;
     let mut last_history_sample: Option<Instant> = None;
     'outer: loop {
@@ -183,128 +197,219 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
             };
             let _ = request.reply.send(reply);
         }
-        let snapshot = match collector.collect(tick_start) {
-            Ok(snapshot) => Some(snapshot),
-            Err(e) => {
-                if opts.once {
-                    return Err(e).with_context(|| "failed to collect system snapshot");
+
+        let mut need_full = false;
+        if opts.once || last_full_scan.is_none() {
+            need_full = true;
+        } else if !adaptive || survival_policy.state() == SurvivalState::Active {
+            need_full = tick_start >= next_full_due;
+        } else if tick_start >= next_full_due {
+            need_full = true;
+        } else {
+            // Idle fast path: only probe global PSI/meminfo; scan /proc and
+            // cgroupfs only when a new pressure episode starts.
+            match collector.probe_system() {
+                Ok(probe) => {
+                    let pressure = pressure_detected(
+                        probe.memory.as_ref(),
+                        probe.memory_pressure.as_ref(),
+                        probe.cpu_pressure.as_ref(),
+                        &cfg.survival,
+                    );
+                    if !pressure {
+                        survival_policy.clear_pending_trigger();
+                        if idle_pressure_active {
+                            idle_pressure_active = false;
+                            if let Some(last_full) = last_full_scan {
+                                let idle_due = last_full + IDLE_FULL_SCAN_INTERVAL;
+                                if next_full_due < idle_due {
+                                    next_full_due = idle_due;
+                                }
+                            }
+                        }
+                    } else if !idle_pressure_active {
+                        idle_pressure_active = true;
+                        need_full = true;
+                    }
+                    if !opts.dry_run {
+                        ipc_state.refresh_system_status(&probe, now_unix_ms());
+                    }
                 }
-                // Keep existing cgroup protections in place while collection
-                // is failing and retry on the next tick.
-                warn!(error = %e, "failed to collect system snapshot; keeping current limits and retrying");
-                None
-            }
-        };
-
-        if let Some(snapshot) = snapshot {
-            let classification = classifier.classify(&snapshot, own_pid);
-            if !opts.dry_run {
-                ipc_state.update_processes(build_process_infos(&snapshot, &classification));
-            }
-            log_tick(
-                &snapshot,
-                &classification,
-                opts.dry_run,
-                survival_policy.state(),
-            );
-
-            if cfg.survival.enabled {
-                let step = survival_policy.step_with_protected(
-                    &snapshot,
-                    &cfg.survival,
-                    tick_start,
-                    cores,
-                    &classification.protected_cgroups,
-                );
-                handle_survival_step(
-                    &step,
-                    &mut survival_actuator,
-                    opts.dry_run,
-                    &snapshot.devices,
-                );
-
-                if !opts.dry_run {
-                    let now_unix = now_unix_ms();
-                    let offender_paths: Vec<String> = step
-                        .offenders
-                        .iter()
-                        .map(|o| o.cgroup.as_str().to_string())
-                        .collect();
-                    if step.newly_engaged {
-                        ipc_state.push_history(HistoryRecord::event(
-                            "engaged",
-                            step.state.to_string(),
-                            step.reasons.clone(),
-                            offender_paths.clone(),
-                            None,
-                        ));
-                        notify_engage(&step, classification.protected_cgroups.len());
-                    } else if step.state == SurvivalState::Active
-                        && !step.released
-                        && last_active_targets
-                            .as_ref()
-                            .is_some_and(|previous| previous != &offender_paths)
+                Err(e) => {
+                    let now = Instant::now();
+                    if last_probe_error_log
+                        .map(|last| now.saturating_duration_since(last) >= PROBE_ERROR_LOG_INTERVAL)
+                        .unwrap_or(true)
                     {
-                        ipc_state.push_history(HistoryRecord::event(
-                            "targets_changed",
-                            step.state.to_string(),
-                            step.reasons.clone(),
-                            offender_paths.clone(),
-                            None,
-                        ));
+                        last_probe_error_log = Some(now);
+                        warn!(error = %e, "fast system probe failed; continuing without full scan");
                     }
-                    if step.released {
-                        ipc_state.push_history(HistoryRecord::event(
-                            "released",
-                            step.state.to_string(),
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                        ));
-                        notify_release();
-                    }
-                    last_active_targets = if step.state == SurvivalState::Active {
-                        Some(offender_paths)
-                    } else {
-                        None
-                    };
+                }
+            }
+        }
+        if adaptive
+            && !need_full
+            && survival_policy.state() == SurvivalState::Active
+            && !opts.dry_run
+        {
+            // Keep GUI PSI/memory readings fresh between Active full scans.
+            if let Ok(probe) = collector.probe_system() {
+                ipc_state.refresh_system_status(&probe, now_unix_ms());
+            }
+        }
 
-                    let status = build_runtime_status(
+        let mut pressure_after = false;
+        if need_full {
+            match collector.collect(tick_start) {
+                Ok(snapshot) => {
+                    let classification = classifier.classify(&snapshot, own_pid);
+                    if !opts.dry_run {
+                        ipc_state.update_processes(build_process_infos(&snapshot, &classification));
+                    }
+                    log_tick(
                         &snapshot,
                         &classification,
-                        &cfg,
-                        &survival_policy,
-                        &step,
-                        survival_actuator.as_ref(),
-                        opts,
-                        started_at_unix_ms,
-                        tick_start,
-                        now_unix,
-                        &cfg.general.socket,
-                        &config_files,
-                        &managed_processes,
+                        opts.dry_run,
+                        survival_policy.state(),
                     );
-                    ipc_state.update_status(status.clone());
-                    let sample_due = last_history_sample
-                        .map(|last| {
-                            tick_start.saturating_duration_since(last) >= HISTORY_SAMPLE_INTERVAL
-                        })
-                        .unwrap_or(true);
-                    if sample_due {
-                        last_history_sample = Some(tick_start);
-                        ipc_state.push_history(HistoryRecord::Sample {
-                            ts: now_unix,
-                            state: status.survival.state.clone(),
-                            cpu_psi_some_avg10: status.system.cpu_psi_some_avg10,
-                            memory_psi_some_avg10: status.system.memory_psi_some_avg10,
-                            io_psi_some_avg10: status.system.io_psi_some_avg10,
-                            mem_available_kb: status.system.mem_available_kb,
-                            mem_total_kb: status.system.mem_total_kb,
-                            protected_cgroups: status.protected_cgroups.len(),
-                            offenders: status.offenders.len(),
-                            applied_limits: status.applied_limits.len(),
-                        });
+
+                    if cfg.survival.enabled {
+                        let step = survival_policy.step_with_protected(
+                            &snapshot,
+                            &cfg.survival,
+                            tick_start,
+                            cores,
+                            &classification.protected_cgroups,
+                        );
+                        pressure_after = !step.reasons.is_empty();
+                        handle_survival_step(
+                            &step,
+                            &mut survival_actuator,
+                            opts.dry_run,
+                            &snapshot.devices,
+                        );
+
+                        if !opts.dry_run {
+                            let now_unix = now_unix_ms();
+                            let offender_paths: Vec<String> = step
+                                .offenders
+                                .iter()
+                                .map(|o| o.cgroup.as_str().to_string())
+                                .collect();
+                            if step.newly_engaged {
+                                ipc_state.push_history(HistoryRecord::event(
+                                    "engaged",
+                                    step.state.to_string(),
+                                    step.reasons.clone(),
+                                    offender_paths.clone(),
+                                    None,
+                                ));
+                                notify_engage(&step, classification.protected_cgroups.len());
+                            } else if step.state == SurvivalState::Active
+                                && !step.released
+                                && last_active_targets
+                                    .as_ref()
+                                    .is_some_and(|previous| previous != &offender_paths)
+                            {
+                                ipc_state.push_history(HistoryRecord::event(
+                                    "targets_changed",
+                                    step.state.to_string(),
+                                    step.reasons.clone(),
+                                    offender_paths.clone(),
+                                    None,
+                                ));
+                            }
+                            if step.released {
+                                ipc_state.push_history(HistoryRecord::event(
+                                    "released",
+                                    step.state.to_string(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    None,
+                                ));
+                                notify_release();
+                            }
+                            last_active_targets = if step.state == SurvivalState::Active {
+                                Some(offender_paths)
+                            } else {
+                                None
+                            };
+
+                            let status = build_runtime_status(
+                                &snapshot,
+                                &classification,
+                                &cfg,
+                                &survival_policy,
+                                &step,
+                                survival_actuator.as_ref(),
+                                opts,
+                                started_at_unix_ms,
+                                tick_start,
+                                now_unix,
+                                &cfg.general.socket,
+                                &config_files,
+                                &managed_processes,
+                            );
+                            let sample_due = last_history_sample
+                                .map(|last| {
+                                    tick_start.saturating_duration_since(last)
+                                        >= HISTORY_SAMPLE_INTERVAL
+                                })
+                                .unwrap_or(true);
+                            if sample_due {
+                                last_history_sample = Some(tick_start);
+                                ipc_state.push_history(HistoryRecord::Sample {
+                                    ts: now_unix,
+                                    state: status.survival.state.clone(),
+                                    cpu_psi_some_avg10: status.system.cpu_psi_some_avg10,
+                                    memory_psi_some_avg10: status.system.memory_psi_some_avg10,
+                                    io_psi_some_avg10: status.system.io_psi_some_avg10,
+                                    mem_available_kb: status.system.mem_available_kb,
+                                    mem_total_kb: status.system.mem_total_kb,
+                                    protected_cgroups: status.protected_cgroups.len(),
+                                    offenders: status.offenders.len(),
+                                    applied_limits: status.applied_limits.len(),
+                                });
+                            }
+                            ipc_state.update_status(status);
+                        }
                     }
+
+                    last_full_scan = Some(tick_start);
+                    if adaptive {
+                        if survival_policy.state() == SurvivalState::Active {
+                            next_full_due = tick_start + full_interval;
+                        } else if cfg.survival.enabled {
+                            if pressure_after {
+                                // Finish consecutive trigger samples quickly, but
+                                // back off when pressure has no selectable offender.
+                                next_full_due = tick_start
+                                    + if survival_policy.high_count() > 0 {
+                                        fast_interval
+                                    } else {
+                                        full_interval
+                                    };
+                                idle_pressure_active = true;
+                            } else {
+                                next_full_due = tick_start + IDLE_FULL_SCAN_INTERVAL;
+                                idle_pressure_active = false;
+                            }
+                        } else {
+                            next_full_due = tick_start + full_interval;
+                        }
+                    } else {
+                        next_full_due = tick_start + full_interval;
+                    }
+                }
+                Err(e) => {
+                    if opts.once {
+                        return Err(e).with_context(|| "failed to collect system snapshot");
+                    }
+                    // Keep existing cgroup protections in place while collection
+                    // is failing and retry on the next tick.
+                    warn!(error = %e, "failed to collect system snapshot; keeping current limits and retrying");
+                    last_full_scan = Some(tick_start);
+                    next_full_due = tick_start + full_interval;
                 }
             }
 
@@ -317,28 +422,34 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
             break;
         }
 
-        next_tick += interval;
         let after_tick = Instant::now();
-        if next_tick <= after_tick {
-            // Tick took longer than one interval: do not burst to catch up.
-            next_tick = after_tick + interval;
-        }
+        let wake_at = if adaptive {
+            next_fast += fast_interval;
+            if next_fast <= after_tick {
+                next_fast = after_tick + fast_interval;
+            }
+            next_fast
+        } else {
+            if next_full_due <= after_tick {
+                next_full_due = after_tick + full_interval;
+            }
+            next_full_due
+        };
 
         loop {
             if stop.load(Ordering::Relaxed) {
                 break 'outer;
             }
             let now = Instant::now();
-            if now >= next_tick {
+            if now >= wake_at {
                 break;
             }
-            let sleep_for = next_tick
+            let sleep_for = wake_at
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(100));
             thread::sleep(sleep_for);
         }
     }
-
     if let Some(actuator) = survival_actuator.as_mut() {
         actuator.restore_all();
     }
@@ -673,6 +784,9 @@ fn log_tick(
     dry_run: bool,
     survival_state: crate::guard::survival::SurvivalState,
 ) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let (critical, group, isolate, skip) = classification.kind_counts();
     let mut groups: Vec<_> = snapshot.cgroups.iter().collect();
     groups.sort_by(|a, b| {

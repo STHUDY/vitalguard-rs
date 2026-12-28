@@ -1,101 +1,83 @@
 # 性能开销评估
 
-本文评估 `vitalguard-rs` 守护进程常驻运行时的性能开销，包括实测数据、开销来源、适用性判断和后续优化方向。数据基于发布版 release 构建（默认配置已调优为 1000 ms 采样周期）。
+本文记录 `vitalguard-rs` 守护进程常驻运行时的性能开销、测试方法和优化结果。数据基于 release 构建，测试服务器为 `47.79.92.86`（2 vCPU / 701 MiB / Debian 12 / 约 110 个进程 / 27 个 cgroup）。
 
 ## 1. 结论摘要
 
-- **普通桌面 / 中小型服务器（数百个进程）**：当前开销较低。实测非 root、约 520 个进程、默认 1000 ms 采样周期下，CPU 占用约 **单核 0.8%**，常驻内存（RSS）约 **5 MiB**；空闲时没有周期性磁盘写入，默认日志只在状态变化时输出。
-- **大型主机（2000+ 进程）或 root 全量采集**：全量 `/proc` 扫描仍是当前主要开销来源，CPU 可能上升到单核数个百分点。这是 MVP 阶段实现方式带来的固有成本，后续有明确的优化空间。
-- **参数调优结果**：默认 `sample_ms` 从 500 ms 调整为 **1000 ms**（`trigger_samples = 2` 时触发延迟约 2 秒）。同机实测 CPU 占用从约 1.6% 单核降至约 **0.8% 单核**；需要更快响应时可手动设回 500 ms。
-- **保活激活（Active）期间**：会读取受保护/被限制 cgroup 的控制文件，并在每个 tick 原子重写一次 `survival-journal.json`（小文件），开销较小；不会写全局 sysctl、不会改动 I/O 调度器。
-- **总体评价**：当前实现适合作为轻量常驻工具使用，功能正确性优先于极致性能；在进程数特别多或 CPU 预算紧张的场景，建议调大采样周期并关注后续优化。
+- **空闲开销（优化后）**：在测试服务器上实测约 **0.18% 单核**（60 秒内 11 个调度 tick，含启动开销），RSS 约 **4.5 MiB**，单线程。
+- **优化前空闲开销**：同机默认 1000 ms 全量轮询约 **0.95% 单核**（20 秒 19 个 tick），单次全量采集约 8.65 ms（collect 6.28 ms + classify 2.36 ms）。
+- **主要优化**：
+  - 快慢分层采集：空闲时每 250 ms 只探测 `/proc/pressure/*` 与 `/proc/meminfo`（约 0.05 ms/次），每 5 秒才执行一次全量 `/proc` 扫描；发现压力时立即全量扫描；
+  - 进程静态元数据（`exe`、`cmdline`、`uid`）按 `(pid, starttime)` 缓存 30 秒，`comm` 变化或 TTL 到期立即刷新；`stat`/`io`/`cgroup` 仍每次读取以保证速率与 cgroup 归属准确；
+  - 设备解析结果缓存 30 秒；
+  - 分类器的 glob pattern 预编译，字面量与 ASCII 通配符不再产生临时 `Vec<char>` 分配；测试服务器上 `classify` 从 2.36 ms 降到约 **0.15 ms**；
+  - 保活 Active 期间相同目标计划 5 秒内不重复读写 cgroupfs，journal 内容未变化时不重写磁盘；
+  - `log_tick()` 在未启用 debug 日志时不做排序和字符串格式化；
+  - IPC 状态/历史/进程 JSON 结果缓存，并直接输出缓存 JSON，去掉 `serde_json::Value` 中间树与整份记录克隆。
+- **响应延迟**：默认 `trigger_samples = 2` 时，内存压力可在约 **250–500 ms** 内进入保活并施加限制（测试服务器实测约 256 ms）；CPU 压力仍沿用 `some avg10` 阈值语义（10 秒滑动平均），未改变既有触发策略。
+- **Active 期间**：测试服务器强制保活状态下 30 秒平均约 **0.6% 单核**（主要为每秒一次全量快照），真实写入 cgroup 的控制文件操作只在目标/限制变化时发生。
 
-## 2. 实测数据
+## 2. 优化前后对比（测试服务器）
 
-测试条件：
+测试条件：root、`daemon --dry-run`、相同 `config/10-system.toml` + `config/20-desktop.toml`，采样窗口从进程启动 1 秒后开始读取 `/proc/<pid>/stat` 的 utime+stime。
 
-| 项目 | 值 |
-|---|---|
-| 构建 | `cargo build --release`（优化构建） |
-| 运行模式 | `daemon --foreground --dry-run` |
-| 权限 | 非 root |
-| 默认采样周期 | 1000 ms（`min(monitor.interval_ms=1000, survival.sample_ms=1000)`） |
-| 采样时长 | 20 秒 |
-| `/proc` 下进程目录数 | 约 523 |
-| 测量方式 | 读取 `/proc/<pid>/stat` 的 utime/stime 差值，以及 `/proc/<pid>/status` 的 `VmRSS` |
-
-结果：
-
-| 指标 | 默认 1000 ms（调优后） | 对照：500 ms |
+| 场景 | 优化前 | 优化后 |
 |---|---|---|
-| CPU 时间 | 约 0.160 CPU 秒 / 20 秒 | 约 0.320 CPU 秒 / 20 秒 |
-| CPU 占用 | 约 **0.80% 单核**（4 核约 0.20%、8 核约 0.10%、16 核约 0.05% 整机） | 约 **1.60% 单核** |
-| 常驻内存（RSS） | 约 5 MiB（5116 KiB） | 约 5 MiB（5232 KiB） |
-| 触发延迟（`trigger_samples=2`） | 约 2 秒 | 约 1 秒 |
-| 线程 | 单线程主循环，无额外后台线程 |
-| 空闲磁盘写 | 几乎为零（仅默认日志级别下的启动/停止日志） |
-| 日志 | 默认 `info` 仅输出启动/停止/触发/释放等状态变化；每 tick 的详细日志降为 `debug` |
+| 空闲 / 默认（约 110 进程） | 约 0.95% 单核（19 ticks / 20 s） | 强制空闲 0.18% 单核（11 ticks / 60 s，含启动） |
+| 单次全量扫描 `collect` | 6.28 ms | 5.21 ms |
+| 单次全量扫描 `classify` | 2.36 ms | 0.15 ms |
+| 单次快层探测 `probe_system` | — | 0.054 ms |
+| 常驻内存 RSS | 4.8 MiB | 4.5–4.6 MiB |
+| 触发延迟（`trigger_samples = 2`） | 约 1–2 s | 实测约 256 ms（内存压力） |
+| 强制 Active（30 s，每秒全量） | — | 约 0.6% 单核 |
 
-### 实测的限制
+说明：测试服务器的 `MemAvailable` 在 128 MiB 阈值附近波动，默认配置下会频繁进入保活；上表"空闲"数据使用了临时测试配置关闭压力触发，以测量纯空闲稳态。测试配置仅位于测试机 `/tmp`，不随软件包发布。
 
-- 非 root 运行时，很多其他用户的 `/proc/<pid>/io` 会因权限被跳过，因此 **root 下可见进程更多，实际开销可能高于上表**。
-- 进程数量、内核配置（`/proc` 大小、权限）、采样周期都会影响结果，上表只代表上述测试环境，不应当当作所有机器的固定值。
-- root 全量采集、2000+ 进程、长时间（小时级）CPU/RSS 曲线尚未做基准测试，属于后续需要补充的验证项。
+本机桌面（Arch / KDE Wayland，约 300+ 可见进程的非 root `--dry-run`）上，同样 20 秒窗口的 CPU 从约 2.9% 单核降到约 0.45% 单核；root 守护进程此前在约 800 个可见进程下平均约 5% 单核。
 
-## 3. 开销来源
+## 3. 当前架构
 
-### 3.1 每个 tick 的采集
+```text
+快层（250 ms，仅全局小文件）
+  /proc/pressure/{io,cpu,memory}, /proc/meminfo
+        │ 空闲且无压力：只刷新 GUI 在线心跳/系统读数
+        │ 检测到压力：立即触发全量扫描
+        ▼
+全量层（压力出现时立即；Active 期每 sample_ms；空闲每 5 s）
+  /proc/<pid>/{stat,io,cgroup} + 缓存的 exe/cmdline/uid
+  /sys/fs/cgroup/<leaf>/{memory.current,cpu.stat}
+  设备解析结果缓存（30 s）
+        │
+        ▼
+分类器（预编译 glob） → 保活状态机 → 变化时才写 cgroup/journal
+```
 
-默认启用保活时 tick 周期为 1000 ms（每秒 1 次；若把 `sample_ms` 调到 500 则每秒 2 次），每次采集包括：
+相关代码位置：
 
-- 读取全局文件：`/proc/pressure/{io,cpu,memory}`、`/proc/meminfo`、`/proc/vmstat`、`/proc/self/mountinfo`（`devices = ["auto"]` 时）以及设备 sysfs 信息；
-- 遍历 `/proc` 下每个数字目录（每个可见进程）：
-  - 读取并解析 `/proc/<pid>/stat`；
-  - 读取并解析 `/proc/<pid>/io`；
-  - 读取并解析 `/proc/<pid>/cgroup`；
-  - `readlink` `/proc/<pid>/exe`；
-  - 读取 `/proc/<pid>/cmdline`；
-  - `stat` `/proc/<pid>` 获取 UID。
-- 对每个进程约 6–7 次文件操作，500 个进程、默认 1 tick/s 时约为每秒 3000–3500 次 `/proc` 文件操作（500 ms 周期时翻倍到约 6000–7000 次/秒）；开销大致与 **可见进程数 × 每秒 tick 数** 成正比。
+- `src/collector/mod.rs`：`probe_system()` 快层探测、`Collector::collect()` 全量采集、进程元数据与设备缓存；
+- `src/daemon.rs`：快慢分层调度、空闲 5 秒刷新、压力触发立即扫描、`log_tick` 日志级别门控；
+- `src/core/classifier.rs`：`GlobPattern` 预编译匹配；
+- `src/guard/survival.rs`：`pressure_detected()` 快速判断、Active 计划签名去重、journal 去重持久化；
+- `src/ipc.rs`：JSON 结果缓存、`refresh_system_status()` 低成本刷新系统读数。
 
-### 3.2 保活激活（Active）期间
+## 4. 限制与后续方向
 
-- 每 tick 读取受保护 cgroup 与被限制 cgroup 的控制文件（`cpu.weight`、`memory.low`、`cpu.max`、`memory.high`、`memory.max`、`io.max`、`cgroup.subtree_control` 等）以确认当前值；每个目标只有少量小文件读取/写入。
-- 当前实现每个 Active tick 都会把 `survival-journal.json` 重写一次（写临时文件 + `rename`），文件通常只有几 KB；这是很小的开销，但属于可以进一步优化的点（仅在内容变化时持久化）。
-- 发生实际限制变更时才会写 cgroup 控制文件；不涉及磁盘路径的文件写入，不修改 `vm.dirty_*` 或 I/O 调度器。
+- Active 期间仍按 `sample_ms`（默认 1 s）执行全量 `/proc` 扫描以复核 offender 与释放条件；在 110 进程服务器上约 0.6% 单核，数千进程大主机仍会相应升高。后续可将 Active 期改为直接读取 cgroup `io.stat`/`cpu.stat` 或使用 `inotify`/PSI trigger 事件驱动；
+- CPU 触发沿用 PSI `some avg10`（10 秒窗口），内存触发使用瞬时 `MemAvailable`，因此内存压力响应为亚秒级、CPU 持续高压的判定仍有一定平滑延迟；
+- 快层探测间隔（250 ms）与空闲全量刷新间隔（5 s）目前为内置常量，尚未暴露为配置项；
+- 非 root 运行时部分 `/proc/<pid>/io` 因权限不可读会被跳过；生产环境 root 守护进程可读进程更多，开销随可见进程数增长；
+- 设备热插拔/更换最长在 30 秒缓存 TTL 后生效。
 
-### 3.3 一次性命令
-
-- `doctor`：只做一次环境探测，之后立即退出，开销可忽略。
-- `status`：固定做两次采样（中间固定等待 250 ms），用于一次性查看；命令总耗时主要由这 250 ms 等待决定，不常驻，不纳入长期开销。
-
-## 4. 评价
-
-1. **常驻成本较低**：单线程、约 5 MiB 内存、默认采样周期下调优后空闲 CPU 约 0.8% 单核，空闲几乎无磁盘写和日志刷屏，相比很多常驻监控程序属于轻量级。对多数桌面用户和小型服务器，默认 1000 ms 采样在响应速度与开销之间取得了较好的平衡。
-2. **主要瓶颈仍是全量 `/proc` 扫描频率**：当前每次 tick 会扫描所有可见进程；进程数越多、可见性越完整（root），单核 CPU 占用越高。几百进程的普通机器不是问题，但几千进程的构建机/容器宿主需要关注（可继续调大 `sample_ms` 或等待后续按进程缓存/分级采集优化）。
-3. **Active 期开销不是主要矛盾**：cgroup 控制文件读写本身很轻，journal 每 tick 重写是小文件操作；真正需要注意的是不要把 tick 日志开到 `debug` 长期运行（会产生大量 systemd journal 写入），生产环境保持默认 `info` 即可。
-4. **当前实现足够作为 MVP 使用**，但在大型主机上有明确的优化收益；建议将性能基准纳入后续版本验证。
-
-## 5. 降低开销的方法
-
-用户侧可调：
+## 5. 降低开销的用户侧选项
 
 ```toml
 [monitor]
-interval_ms = 1000      # 默认采样间隔
+interval_ms = 1000      # 监控基础周期
 
 [survival]
 enabled = true
-sample_ms = 1000        # 发布默认值：CPU 开销约为 500 ms 时的一半，触发延迟约 2 秒
+sample_ms = 1000        # Active 期全量复核周期；空闲期不受此值影响（250ms 快层 + 5s 全量刷新）
 ```
 
-- 默认已将 `sample_ms` 调优为 1000 ms（相比 500 ms CPU 开销从约 1.6% 降至约 0.8% 单核，触发延迟从约 1 秒增加到约 2 秒）。如果需要更快响应、且 CPU 预算充足，可设回 `500`。
-- 如果完全不需要多资源保活，可设置 `[survival] enabled = false`，此时 tick 周期回到 `monitor.interval_ms`（默认 1000 ms）；注意真实模式还需要至少一个保护名单配置。
-- 保持日志级别为默认 `info` 或更高（`warn`/`error`），避免长期开启 `--log-level debug`。
-
-后续代码优化方向（尚未实现）：
-
-- 分离采集频率：PSI/`meminfo` 保持高频（如 500 ms），全量进程扫描保持 1000 ms 或仅扫描候选 cgroup，从而同时保留快速响应与低开销；
-- 缓存进程静态元数据（`exe`、`cmdline`、`comm`），仅在进程新出现或变化时重读；
-- 只在 journal 内容变化时持久化，避免 Active 期间每 tick 重写；
-- 提供可重复的 benchmark/压力测试脚本，分别在 root 与非 root、数百与数千进程场景下记录 CPU/RSS/延迟。
+- 保持日志级别为默认 `info` 或更高，避免长期开启 `--log-level debug`（会输出每 tick 详情并增加 journal 写入）。
+- 如果完全不需要保活，可设置 `[survival] enabled = false`；此时按 `monitor.interval_ms` 执行全量采集。

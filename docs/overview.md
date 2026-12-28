@@ -32,7 +32,7 @@
 - `doctor`：检查配置加载情况、cgroup v2、PSI、root 权限、`io` 控制器、systemd、设备与调度器等环境前提，并给出修复提示。
 - `status` / `status --dry-run`：采集并展示 PSI、内存余量、回写指标、块设备、受保护 cgroup，以及按读写速率排序的 cgroup/进程，支持人类可读与 JSON 输出。
 - `daemon --dry-run`：只读运行守护循环，观察保活决策而不写任何 cgroup。
-- 采集器同时读取 I/O、CPU、内存 PSI、`/proc/meminfo`、`/proc/vmstat`、`/proc/<pid>/{stat,io,cgroup}`、`/sys/fs/cgroup` 与块设备信息；进程读取中途退出会被跳过，长时间休眠后会重置速率基线。
+- 采集器采用快慢分层：空闲时每 250ms 仅读取 PSI、`/proc/meminfo` 等全局压力信号，每 5s 才做一次全量扫描；压力出现时立即执行全量扫描。全量扫描读取 `/proc/<pid>/{stat,io,cgroup}` 并缓存 `exe`/`cmdline`/`uid` 等静态元数据，同时读取 `/sys/fs/cgroup` 与块设备信息（设备解析结果缓存 30s）；进程读取中途退出会被跳过，长时间休眠后会重置速率基线。
 
 ### 2.3 配置与分类（已实现）
 

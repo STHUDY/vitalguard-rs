@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -161,6 +161,19 @@ impl SurvivalPolicy {
         self.last_release
     }
 
+    /// Number of consecutive pressure samples accumulated while Idle.
+    pub fn high_count(&self) -> u32 {
+        self.high_count
+    }
+
+    /// Clear a partially accumulated trigger when a high-frequency probe shows
+    /// that pressure is no longer present. Only meaningful while Idle.
+    pub fn clear_pending_trigger(&mut self) {
+        if self.state == SurvivalState::Idle {
+            self.high_count = 0;
+        }
+    }
+
     /// 推进保活状态机并返回本次决策（纯逻辑，不触碰 cgroupfs）。
     ///
     /// * `Idle`：连续 `trigger_samples` 次压力成立且能选出 offender 时进入 Active；
@@ -305,6 +318,44 @@ impl Default for SurvivalPolicy {
     }
 }
 
+fn memory_available_limit_bytes(total_kb: u64, cfg: &SurvivalConfig) -> u64 {
+    let total_bytes = total_kb.saturating_mul(1024);
+    let ratio_min = (total_bytes as f64 * cfg.mem_available_min_ratio) as u64;
+    cfg.mem_available_min_bytes.max(ratio_min)
+}
+
+/// Fast boolean check of the same pressure conditions used by
+/// [`pressure_reasons`]. Used by the daemon's high-frequency system probe to
+/// avoid a full `/proc` scan while the system is idle.
+pub fn pressure_detected(
+    memory: Option<&crate::core::model::MemoryStats>,
+    memory_pressure: Option<&crate::core::model::PsiStats>,
+    cpu_pressure: Option<&crate::core::model::PsiStats>,
+    cfg: &SurvivalConfig,
+) -> bool {
+    if let Some(mem) = memory {
+        let avail = mem.available_kb.saturating_mul(1024);
+        let min = memory_available_limit_bytes(mem.total_kb, cfg);
+        if avail < min {
+            return true;
+        }
+    }
+    if memory.is_none()
+        && let Some(p) = memory_pressure
+        && cfg.mem_pressure_high > 0.0
+        && p.some.avg10 >= cfg.mem_pressure_high
+    {
+        return true;
+    }
+    if let Some(p) = cpu_pressure
+        && cfg.cpu_pressure_high > 0.0
+        && p.some.avg10 >= cfg.cpu_pressure_high
+    {
+        return true;
+    }
+    false
+}
+
 /// Evaluate pressure signals. Returns `(reasons, memory_triggered)`.
 ///
 /// Memory is driven by `MemAvailable` headroom (fast and not self-inflated by
@@ -316,10 +367,8 @@ fn pressure_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> (Vec<String>, 
     let mut memory_triggered = false;
 
     if let Some(mem) = &snapshot.memory {
-        let total = mem.total_kb.saturating_mul(1024);
         let avail = mem.available_kb.saturating_mul(1024);
-        let ratio_min = (total as f64 * cfg.mem_available_min_ratio) as u64;
-        let min = cfg.mem_available_min_bytes.max(ratio_min);
+        let min = memory_available_limit_bytes(mem.total_kb, cfg);
         if avail < min {
             memory_triggered = true;
             reasons.push(format!(
@@ -698,7 +747,78 @@ pub struct SurvivalActuator {
     subtree: BTreeMap<String, SubtreeRecord>,
     /// If recovery failed, do not let Drop/persist delete the damaged journal.
     protect_journal: bool,
+    /// Last applied target plan; identical plans are skipped unless the retry
+    /// interval elapses, avoiding repeated cgroupfs reads/writes every tick.
+    last_applied: Option<(Instant, AppliedSignature)>,
+    /// Last journal JSON written to disk, used to skip unchanged writes.
+    last_persisted_json: Option<String>,
 }
+
+/// Limit-relevant subset of an Active `SurvivalStep` (ignores process names in
+/// offender metadata so notification-only changes do not trigger re-applies).
+type IoSig = Option<(u64, u64, u64, u64)>;
+type ProtectedLimitSig = (String, Option<(u64, u64)>, Option<u64>, Option<u64>, IoSig);
+type OffenderSig = (String, u64, u64, u64, Option<u64>, IoSig);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedSignature {
+    protection: Vec<(String, u32, u64)>,
+    protected_limits: Vec<ProtectedLimitSig>,
+    offenders: Vec<OffenderSig>,
+    devices: Vec<String>,
+}
+
+impl AppliedSignature {
+    fn from_step(step: &SurvivalStep, devices: &[DeviceRef]) -> Self {
+        let io_sig = |io: &Option<IoLimitSpec>| {
+            io.as_ref()
+                .map(|io| (io.read_bps, io.write_bps, io.read_iops, io.write_iops))
+        };
+        Self {
+            protection: step
+                .protection
+                .iter()
+                .map(|p| {
+                    (
+                        p.cgroup.as_str().to_string(),
+                        p.cpu_weight,
+                        p.memory_low_bytes,
+                    )
+                })
+                .collect(),
+            protected_limits: step
+                .protected_limits
+                .iter()
+                .map(|p| {
+                    (
+                        p.cgroup.as_str().to_string(),
+                        p.cpu_max,
+                        p.memory_high_bytes,
+                        p.memory_max_bytes,
+                        io_sig(&p.io),
+                    )
+                })
+                .collect(),
+            offenders: step
+                .offenders
+                .iter()
+                .map(|o| {
+                    (
+                        o.cgroup.as_str().to_string(),
+                        o.cpu_quota_usec,
+                        o.cpu_period_usec,
+                        o.memory_high_bytes,
+                        o.memory_max_bytes,
+                        io_sig(&o.io),
+                    )
+                })
+                .collect(),
+            devices: devices.iter().map(|d| d.id.to_string()).collect(),
+        }
+    }
+}
+
+const ACTIVE_REAPPLY_INTERVAL: Duration = Duration::from_secs(5);
 
 impl SurvivalActuator {
     pub fn new(state_dir: &Path) -> Self {
@@ -707,6 +827,8 @@ impl SurvivalActuator {
             entries: BTreeMap::new(),
             subtree: BTreeMap::new(),
             protect_journal: false,
+            last_applied: None,
+            last_persisted_json: None,
         }
     }
 
@@ -783,11 +905,15 @@ impl SurvivalActuator {
         }
     }
 
-    fn persist(&self) -> io::Result<()> {
+    fn persist(&mut self) -> io::Result<()> {
         if self.entries.is_empty() && self.subtree.is_empty() {
             if self.journal_path.exists() {
                 fs::remove_file(&self.journal_path)?;
             }
+            self.last_persisted_json = Some(String::new());
+            return Ok(());
+        }
+        if self.protect_journal {
             return Ok(());
         }
         if let Some(parent) = self.journal_path.parent() {
@@ -808,15 +934,27 @@ impl SurvivalActuator {
         };
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| io::Error::other(format!("serialize survival journal: {e}")))?;
+        if self.last_persisted_json.as_deref() == Some(json.as_str()) && self.journal_path.exists()
+        {
+            return Ok(());
+        }
         let tmp = self.journal_path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
+        fs::write(&tmp, &json)?;
         fs::rename(&tmp, &self.journal_path)?;
+        self.last_persisted_json = Some(json);
         Ok(())
     }
 
     /// Apply protections and offender caps for an Active step, restoring any
     /// earlier Active targets that are no longer in the desired set.
     pub fn apply(&mut self, step: &SurvivalStep, devices: &[DeviceRef]) {
+        let signature = AppliedSignature::from_step(step, devices);
+        if let Some((applied_at, previous)) = &self.last_applied
+            && *previous == signature
+            && applied_at.elapsed() < ACTIVE_REAPPLY_INTERVAL
+        {
+            return;
+        }
         for spec in &step.protection {
             self.apply_protection(spec);
         }
@@ -831,6 +969,7 @@ impl SurvivalActuator {
         if let Err(e) = self.persist() {
             warn!(error = %e, "failed to persist survival journal");
         }
+        self.last_applied = Some((Instant::now(), signature));
     }
 
     /// Restore journaled files that are no longer desired in the Active step
@@ -1198,6 +1337,7 @@ impl SurvivalActuator {
 
     /// Restore all modified cgroup files and subtree controls.
     pub fn restore_all(&mut self) {
+        self.last_applied = None;
         let keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
         for key in keys {
             let Some(entry) = self.entries.get(&key).cloned() else {
@@ -2119,6 +2259,38 @@ mod tests {
             .expect("encode.scope should be an offender");
         assert_eq!(offender.process_names[0], "ffmpeg");
         assert_eq!(offender.process_count, 3);
+    }
+
+    #[test]
+    fn fast_pressure_detection_matches_reason_logic() {
+        let cfg = SurvivalConfig::default();
+        let low_mem = mem(700, 40);
+        assert!(pressure_detected(Some(&low_mem), None, None, &cfg));
+        let ok_mem = mem(700, 400);
+        assert!(!pressure_detected(Some(&ok_mem), None, None, &cfg));
+        let high_cpu = psi(95.0);
+        assert!(pressure_detected(
+            Some(&ok_mem),
+            None,
+            Some(&high_cpu),
+            &cfg
+        ));
+        let low_cpu = psi(0.0);
+        assert!(!pressure_detected(
+            Some(&ok_mem),
+            None,
+            Some(&low_cpu),
+            &cfg
+        ));
+        // Memory PSI is only a fallback when /proc/meminfo is unavailable.
+        let high_mem_psi = psi(95.0);
+        assert!(!pressure_detected(
+            Some(&ok_mem),
+            Some(&high_mem_psi),
+            None,
+            &cfg
+        ));
+        assert!(pressure_detected(None, Some(&high_mem_psi), None, &cfg));
     }
 
     #[test]

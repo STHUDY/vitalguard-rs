@@ -27,10 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
+use crate::collector::SystemProbe;
 use crate::telemetry::{HistoryRecord, ProcessInfoStatus, RuntimeStatus, STATUS_SCHEMA_VERSION};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -51,8 +52,11 @@ pub struct IpcState {
 #[derive(Default)]
 struct IpcData {
     status: Option<RuntimeStatus>,
+    status_json: Option<Arc<str>>,
     history: VecDeque<HistoryRecord>,
+    history_json: Option<(usize, Arc<str>)>,
     processes: Vec<ProcessInfoStatus>,
+    processes_json: Option<Arc<str>>,
     control: VecDeque<ControlRequest>,
 }
 
@@ -64,7 +68,36 @@ impl IpcState {
     pub fn update_status(&self, status: RuntimeStatus) {
         if let Ok(mut data) = self.inner.lock() {
             data.status = Some(status);
+            data.status_json = None;
         }
+    }
+
+    /// Cheaply refresh the volatile system fields (PSI/memory/timestamp) from
+    /// the high-frequency probe without rebuilding the whole status object.
+    pub fn refresh_system_status(&self, probe: &SystemProbe, now_unix_ms: u64) {
+        let Ok(mut data) = self.inner.lock() else {
+            return;
+        };
+        let Some(status) = data.status.as_mut() else {
+            return;
+        };
+        status.updated_at_unix_ms = now_unix_ms;
+        if let Some(mem) = &probe.memory {
+            status.system.mem_total_kb = mem.total_kb;
+            status.system.mem_available_kb = mem.available_kb;
+            status.system.mem_free_kb = mem.free_kb;
+            status.system.dirty_kb = mem.dirty_kb;
+            status.system.writeback_kb = mem.writeback_kb;
+            status.system.swap_total_kb = mem.swap_total_kb;
+            status.system.swap_free_kb = mem.swap_free_kb;
+        }
+        status.system.io_psi_some_avg10 = probe.psi.some.avg10;
+        status.system.io_psi_full_avg10 = probe.psi.full.avg10;
+        status.system.cpu_psi_some_avg10 = probe.cpu_pressure.as_ref().map(|p| p.some.avg10);
+        status.system.cpu_psi_full_avg10 = probe.cpu_pressure.as_ref().map(|p| p.full.avg10);
+        status.system.memory_psi_some_avg10 = probe.memory_pressure.as_ref().map(|p| p.some.avg10);
+        status.system.memory_psi_full_avg10 = probe.memory_pressure.as_ref().map(|p| p.full.avg10);
+        data.status_json = None;
     }
 
     pub fn push_history(&self, record: HistoryRecord) {
@@ -73,7 +106,63 @@ impl IpcState {
             while data.history.len() > DEFAULT_MAX_HISTORY_RECORDS {
                 data.history.pop_front();
             }
+            data.history_json = None;
         }
+    }
+
+    fn status_json(&self) -> Result<Option<Arc<str>>, String> {
+        let mut data = self
+            .inner
+            .lock()
+            .map_err(|_| "IPC state lock poisoned".to_string())?;
+        let Some(status) = &data.status else {
+            return Ok(None);
+        };
+        if data.status_json.is_none() {
+            let json = serde_json::to_string(status)
+                .map_err(|e| format!("failed to serialize status: {e}"))?;
+            data.status_json = Some(Arc::from(json));
+        }
+        Ok(data.status_json.clone())
+    }
+
+    fn history_json(&self, limit: usize) -> Result<Arc<str>, String> {
+        let mut data = self
+            .inner
+            .lock()
+            .map_err(|_| "IPC state lock poisoned".to_string())?;
+        let take = limit.max(1).min(data.history.len());
+        if let Some((cached_limit, cached)) = &data.history_json
+            && *cached_limit == take
+        {
+            return Ok(cached.clone());
+        }
+        let records: Vec<&HistoryRecord> = data
+            .history
+            .iter()
+            .skip(data.history.len() - take)
+            .collect();
+        let json = serde_json::to_string(&records)
+            .map_err(|e| format!("failed to serialize history: {e}"))?;
+        let json: Arc<str> = Arc::from(json);
+        data.history_json = Some((take, json.clone()));
+        Ok(json)
+    }
+
+    fn processes_json(&self) -> Result<Arc<str>, String> {
+        let mut data = self
+            .inner
+            .lock()
+            .map_err(|_| "IPC state lock poisoned".to_string())?;
+        if data.processes_json.is_none() {
+            let json = serde_json::to_string(&data.processes)
+                .map_err(|e| format!("failed to serialize processes: {e}"))?;
+            data.processes_json = Some(Arc::from(json));
+        }
+        Ok(data
+            .processes_json
+            .clone()
+            .expect("processes_json just populated"))
     }
 
     pub fn status(&self) -> Option<RuntimeStatus> {
@@ -95,6 +184,7 @@ impl IpcState {
     pub fn update_processes(&self, processes: Vec<ProcessInfoStatus>) {
         if let Ok(mut data) = self.inner.lock() {
             data.processes = processes;
+            data.processes_json = None;
         }
     }
 
@@ -157,23 +247,28 @@ enum IpcRequest {
     Ping,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct IpcResponse {
     ok: bool,
     protocol_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    data_json: Option<Arc<str>>,
     error: Option<String>,
 }
 
 impl IpcResponse {
-    fn ok(data: Value) -> Self {
+    fn ok_json(data_json: Arc<str>) -> Self {
         Self {
             ok: true,
             protocol_version: IPC_PROTOCOL_VERSION,
-            data: Some(data),
+            data_json: Some(data_json),
             error: None,
+        }
+    }
+
+    fn ok_value(value: &Value) -> Self {
+        match serde_json::to_string(value) {
+            Ok(json) => Self::ok_json(Arc::from(json)),
+            Err(e) => Self::error(format!("failed to serialize response: {e}")),
         }
     }
 
@@ -181,9 +276,30 @@ impl IpcResponse {
         Self {
             ok: false,
             protocol_version: IPC_PROTOCOL_VERSION,
-            data: None,
+            data_json: None,
             error: Some(message.into()),
         }
+    }
+
+    fn encode(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"ok\":");
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(",\"protocol_version\":");
+        out.push_str(&self.protocol_version.to_string());
+        if let Some(data) = &self.data_json {
+            out.push_str(",\"data\":");
+            out.push_str(data);
+        }
+        if let Some(error) = &self.error {
+            out.push_str(",\"error\":");
+            match serde_json::to_string(error) {
+                Ok(escaped) => out.push_str(&escaped),
+                Err(_) => out.push_str("\"internal error\""),
+            }
+        }
+        out.push_str("}\n");
+        out
     }
 }
 
@@ -217,24 +333,21 @@ fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcRespons
         Err(e) => return IpcResponse::error(format!("invalid request: {e}")),
     };
     match request {
-        IpcRequest::Status => match state.status() {
-            Some(status) => match serde_json::to_value(&status) {
-                Ok(value) => IpcResponse::ok(value),
-                Err(e) => IpcResponse::error(format!("failed to serialize status: {e}")),
-            },
-            None => IpcResponse::error("status snapshot is not available yet"),
+        IpcRequest::Status => match state.status_json() {
+            Ok(Some(json)) => IpcResponse::ok_json(json),
+            Ok(None) => IpcResponse::error("status snapshot is not available yet"),
+            Err(e) => IpcResponse::error(e),
         },
         IpcRequest::History { limit } => {
             let limit = limit.unwrap_or(5000).clamp(1, DEFAULT_MAX_HISTORY_RECORDS);
-            let records = state.history(limit);
-            match serde_json::to_value(&records) {
-                Ok(value) => IpcResponse::ok(value),
-                Err(e) => IpcResponse::error(format!("failed to serialize history: {e}")),
+            match state.history_json(limit) {
+                Ok(json) => IpcResponse::ok_json(json),
+                Err(e) => IpcResponse::error(e),
             }
         }
-        IpcRequest::Processes => match serde_json::to_value(state.processes()) {
-            Ok(value) => IpcResponse::ok(value),
-            Err(e) => IpcResponse::error(format!("failed to serialize processes: {e}")),
+        IpcRequest::Processes => match state.processes_json() {
+            Ok(json) => IpcResponse::ok_json(json),
+            Err(e) => IpcResponse::error(e),
         },
         IpcRequest::SetProtectedProcesses { processes } => {
             if !control_allowed_uid(peer) {
@@ -243,11 +356,11 @@ fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcRespons
                 );
             }
             match state.submit_set_protected_processes(processes) {
-                Ok(message) => IpcResponse::ok(json!({ "message": message })),
+                Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
                 Err(e) => IpcResponse::error(e),
             }
         }
-        IpcRequest::Ping => IpcResponse::ok(json!({
+        IpcRequest::Ping => IpcResponse::ok_value(&json!({
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_version": IPC_PROTOCOL_VERSION,
             "schema_version": STATUS_SCHEMA_VERSION,
@@ -271,10 +384,7 @@ fn handle_connection(mut stream: UnixStream, state: IpcState) {
             Ok(0) => break,
             Ok(_) => {
                 let response = handle_request(&state, &line, peer);
-                let Ok(mut text) = serde_json::to_string(&response) else {
-                    break;
-                };
-                text.push('\n');
+                let text = response.encode();
                 if stream.write_all(text.as_bytes()).is_err() || stream.flush().is_err() {
                     break;
                 }
@@ -492,6 +602,52 @@ mod tests {
 
         drop(server);
         assert!(!path.exists(), "socket file should be removed on drop");
+    }
+
+    #[test]
+    fn live_probe_refreshes_system_fields_and_serializes_once() {
+        use crate::collector::SystemProbe;
+        use crate::core::model::{MemoryStats, PsiLine, PsiStats};
+
+        let state = IpcState::new();
+        state.update_status(sample_status());
+        let line = |avg10: f64| PsiLine {
+            avg10,
+            avg60: 0.0,
+            avg300: 0.0,
+            total: 0,
+        };
+        let psi = |avg10: f64| PsiStats {
+            some: line(avg10),
+            full: line(0.0),
+        };
+        let probe = SystemProbe {
+            psi: psi(1.5),
+            cpu_pressure: Some(psi(12.5)),
+            memory_pressure: Some(psi(0.25)),
+            memory: Some(MemoryStats {
+                total_kb: 2048,
+                available_kb: 1024,
+                free_kb: 512,
+                dirty_kb: 7,
+                writeback_kb: 3,
+                swap_total_kb: 0,
+                swap_free_kb: 0,
+            }),
+        };
+        state.refresh_system_status(&probe, 456);
+        let json = state.status_json().unwrap().expect("status json");
+        let cached = state.status_json().unwrap().expect("cached status json");
+        assert!(Arc::ptr_eq(&json, &cached), "status JSON should be cached");
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["updated_at_unix_ms"], 456);
+        assert_eq!(parsed["system"]["mem_available_kb"], 1024);
+        assert_eq!(parsed["system"]["cpu_psi_some_avg10"], 12.5);
+        assert_eq!(parsed["system"]["io_psi_some_avg10"], 1.5);
+        assert_eq!(
+            parsed["system"]["devices"].as_array().unwrap().len(),
+            sample_status().system.devices.len()
+        );
     }
 
     #[test]

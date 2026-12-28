@@ -26,7 +26,8 @@ critical_processes = [
 ]
 
 [survival]
-# 采样周期（毫秒）：1000 平衡响应速度与 CPU 开销；需要更快触发可降到 500。
+# 全量采集周期（毫秒）：空闲时守护进程以 250ms 仅探测 PSI/meminfo，每 5s 做一次全量扫描；
+# 压力出现时立即全量扫描并按此周期在保活期间复核。1000 平衡开销与 Active 期响应。
 sample_ms = 1000
 # 保活模式的关键 cgroup（只调高 cpu.weight / memory.low，不被当作普通 offender）
 protected_cgroups = [

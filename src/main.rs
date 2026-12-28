@@ -611,7 +611,7 @@ impl App {
         let drag_spacer = mouse_area(
             container(space::horizontal().width(Fill))
                 .width(Fill)
-                .height(Fill),
+                .height(32),
         )
         .on_press(Message::DragWindow)
         .on_double_click(Message::ToggleMaximize)

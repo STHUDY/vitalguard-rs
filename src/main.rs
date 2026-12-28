@@ -234,7 +234,7 @@ impl ParamField {
             Self::ReleaseMarginPct => "释放需高于触发阈值 1.5%×总内存（迟滞）",
             Self::ReleasePressurePct => "PSI 需降到触发阈值的此比例以下才算 calm",
             Self::MaxOffenders => {
-                "关闭动态开关时固定为此数量；动态模式下有效上限 = max(此值, 核数/2 且 2–8)，保活开始先限制 1 个，压力持续时每 5 秒增加 1 个非保护重负载进程，直到上限或没有更多候选"
+                "仅关闭动态开关时生效：固定取前 N 个。开启动态模式时不设数量上限，由合格候选数量与压力决定"
             }
             Self::ReserveCpus => "为系统/SSH 保留的 CPU 核数",
             Self::IoReadMiB => "offender 读带宽上限（MiB/s）",
@@ -2334,7 +2334,7 @@ impl App {
         // Protection
         let mut prot = column![
             text(format!(
-                "受保护目标（cpu.weight / memory.low） · {}",
+                "受保护目标（cpu.weight / memory.low / memory.min） · {}",
                 status.protection.len()
             ))
             .size(14)
@@ -2354,15 +2354,17 @@ impl App {
             );
         } else {
             prot = prot.push(table_header(vec![
-                ("资源组 (cgroup)", 58),
-                ("cpu.weight", 20),
-                ("memory.low", 22),
+                ("资源组 (cgroup)", 50),
+                ("cpu.weight", 15),
+                ("memory.low", 17),
+                ("memory.min", 18),
             ]));
             for p in &status.protection {
                 prot = prot.push(table_row(vec![
-                    mono_el(truncate(&p.cgroup, 90), 58),
-                    mono_el(p.cpu_weight.to_string(), 20),
-                    mono_el(format_bytes(p.memory_low_bytes), 22),
+                    mono_el(truncate(&p.cgroup, 90), 50),
+                    mono_el(p.cpu_weight.to_string(), 15),
+                    mono_el(format_bytes(p.memory_low_bytes), 17),
+                    mono_el(format_bytes(p.memory_min_bytes), 18),
                 ]));
                 prot = prot.push(container(rule::horizontal::<Theme>(1)));
             }
@@ -3432,7 +3434,7 @@ impl App {
                         .size(15)
                         .text_size(12.5),
                     checkbox(self.enable_dynamic_offenders)
-                        .label("启用动态最大限制对象数（按 CPU 核数扩展上限，压力持续时逐步增加被限制的非保护重负载进程，已选成员不轮换）")
+                        .label("启用动态限制对象数（不设数量上限；压力持续时每 5 秒增加 1 个非保护重负载进程，严重压力时立即加入全部合格候选，已选成员不轮换）")
                         .on_toggle(Message::ToggleDynamicOffenders)
                         .size(15)
                         .text_size(12.5),

@@ -157,6 +157,8 @@ pub struct ProtectionStatus {
     pub cgroup: String,
     pub cpu_weight: u32,
     pub memory_low_bytes: u64,
+    #[serde(default)]
+    pub memory_min_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

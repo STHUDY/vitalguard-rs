@@ -196,6 +196,8 @@ pub struct OffenderStatus {
     pub cgroup: String,
     pub cpu_quota_usec: u64,
     pub cpu_period_usec: u64,
+    #[serde(default)]
+    pub cpu_weight: u32,
     pub memory_high_bytes: u64,
     pub memory_max_bytes: Option<u64>,
     pub io: Option<IoLimitStatus>,

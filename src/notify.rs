@@ -435,6 +435,7 @@ mod tests {
             cgroup: CgroupPath::new(cgroup),
             cpu_quota_usec: 50_000,
             cpu_period_usec: 100_000,
+            cpu_weight: 10,
             memory_high_bytes: 256 << 20,
             memory_max_bytes: None,
             io: None,

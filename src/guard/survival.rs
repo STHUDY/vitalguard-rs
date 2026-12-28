@@ -59,6 +59,7 @@ pub struct OffenderSpec {
     pub cgroup: CgroupPath,
     pub cpu_quota_usec: u64,
     pub cpu_period_usec: u64,
+    pub cpu_weight: u32,
     pub memory_high_bytes: u64,
     pub memory_max_bytes: Option<u64>,
     pub io: Option<IoLimitSpec>,
@@ -151,6 +152,10 @@ const OFFENDER_MIN_HOLD: Duration = Duration::from_secs(5);
 /// non-protected heavy candidate at this interval while pressure persists.
 const OFFENDER_RAMP_INITIAL: usize = 1;
 const OFFENDER_RAMP_INTERVAL: Duration = Duration::from_secs(5);
+/// Offenders are lowered in CPU scheduling priority (cpu.weight) instead of
+/// being hard-throttled with per-app cpu.max quotas: hard quotas across many
+/// apps starve tasks and inflate CPU PSI even while physical CPUs are idle.
+const OFFENDER_CPU_WEIGHT: u32 = 10;
 /// Severe-pressure thresholds that switch the ramp from one-at-a-time to
 /// immediately adding every qualified non-protected candidate.
 const SEVERE_MEM_PSI: f64 = 50.0;
@@ -162,7 +167,7 @@ const SEVERE_IO_PSI: f64 = 60.0;
 /// driven far below live usage). When usage falls, the budget tracks down.
 const BUDGET_ADJUST_INTERVAL: Duration = Duration::from_secs(2);
 const BUDGET_HEADROOM_MIN_BYTES: u64 = 64 * 1024 * 1024;
-const BUDGET_HEADROOM_RATIO: f64 = 0.01;
+const BUDGET_HEADROOM_RATIO: f64 = 0.02;
 const BUDGET_FLOOR_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const BUDGET_FLOOR_RATIO: f64 = 0.10;
 const BUDGET_SWAP_MIN_BYTES: u64 = 256 * 1024 * 1024;
@@ -1318,40 +1323,23 @@ fn build_offender_specs(
         .unwrap_or(0);
     let cores_f = cores.max(1) as f64;
     let allowed_total = (cores_f - cfg.reserve_cpus).max(cores_f * 0.5).min(cores_f);
+    // Each offender gets a loose hard ceiling (reserve_cpus still protected
+    // when a single app is the only load) plus a low cpu.weight. Under
+    // contention the scheduler shares CPU by weight instead of hard-throttling
+    // each cgroup to a tiny per-period quota.
+    let quota =
+        ((allowed_total * 100_000.0).round() as u64).clamp(10_000, (cores_f * 100_000.0) as u64);
 
-    // CPU quota is shared proportionally to each offender's current CPU load
-    // (with a small per-offender floor). Equal splitting across many offenders
-    // would starve a heavy app (e.g. 25 offenders -> 0.76 core each); weighted
-    // sharing keeps the total CPU budget while letting heavy apps retain a
-    // proportionate share.
-    let cpu_usages: Vec<f64> = members
-        .iter()
-        .map(|cg| cg.cpu_pct.unwrap_or(0.0).max(0.0))
-        .collect();
-    let sum_cpu: f64 = cpu_usages.iter().sum();
-    let quotas: Vec<u64> = cpu_usages
-        .iter()
-        .map(|&cpu| {
-            let share = if sum_cpu > 0.0 {
-                allowed_total * (cpu / sum_cpu)
-            } else {
-                allowed_total / count as f64
-            };
-            let effective = share.clamp(0.1, cores_f);
-            ((effective * 100_000.0).round() as u64).clamp(10_000, (cores_f * 100_000.0) as u64)
-        })
-        .collect();
-
-    // Memory caps are growth ceilings above each offender's live usage, never
-    // below it: setting memory.high under live usage forces synchronous
-    // reclaim and freezes that application (especially with swap full).
-    // The aggregate app.slice budget separately bounds total desktop growth.
+    // Memory caps are growth ceilings with generous headroom above each
+    // offender's live usage, never below it: setting memory.high under live
+    // usage forces synchronous reclaim. Bounded actuator updates let the
+    // ceiling follow live usage upward/downward within journal originals.
     let ratio_budget = (total_mem as f64 * cfg.offender_memory_ratio) as u64;
     let memory_highs: Vec<u64> = members
         .iter()
         .map(|cg| {
             let current = cg.memory_current.unwrap_or(0);
-            let headroom = (current / 20).max(16 * 1024 * 1024);
+            let headroom = (current / 4).max(64 * 1024 * 1024);
             let target = current
                 .saturating_add(headroom)
                 .max(cfg.offender_memory_min_bytes);
@@ -1372,9 +1360,8 @@ fn build_offender_specs(
 
     members
         .iter()
-        .zip(quotas)
         .zip(memory_highs)
-        .map(|((&cg, quota), memory_high)| {
+        .map(|(&cg, memory_high)| {
             let memory_max = if cfg.enable_memory_max {
                 Some((memory_high as f64 * cfg.memory_max_ratio) as u64)
             } else {
@@ -1385,6 +1372,7 @@ fn build_offender_specs(
                 cgroup: cg.path.clone(),
                 cpu_quota_usec: quota,
                 cpu_period_usec: 100_000,
+                cpu_weight: OFFENDER_CPU_WEIGHT,
                 memory_high_bytes: memory_high,
                 memory_max_bytes: memory_max,
                 io: io.clone(),
@@ -1491,7 +1479,7 @@ pub struct SurvivalActuator {
 type IoSig = Option<(u64, u64, u64, u64)>;
 type BudgetSig = (String, Option<u64>, Option<u64>, Option<u64>);
 type ProtectedLimitSig = (String, Option<(u64, u64)>, Option<u64>, Option<u64>, IoSig);
-type OffenderSig = (String, u64, u64, u64, Option<u64>, IoSig);
+type OffenderSig = (String, u64, u64, u32, u64, Option<u64>, IoSig);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedSignature {
@@ -1543,6 +1531,7 @@ impl AppliedSignature {
                     o.cgroup.as_str().to_string(),
                     o.cpu_quota_usec,
                     o.cpu_period_usec,
+                    o.cpu_weight,
                     o.memory_high_bytes,
                     o.memory_max_bytes,
                     io_sig(&o.io),
@@ -1768,6 +1757,56 @@ impl SurvivalActuator {
         }
     }
 
+    /// Pre-existing value for a journaled cgroup file (the value we must never
+    /// loosen beyond). Falls back to the current file content when untouched.
+    fn base_value(&self, cgroup: &str, file: &str, current: &str) -> String {
+        self.entries
+            .get(&(cgroup.to_string(), file.to_string()))
+            .map(|entry| entry.original.clone())
+            .unwrap_or_else(|| current.to_string())
+    }
+
+    /// Apply a numeric upper limit in either direction, but never loosen past
+    /// a stricter pre-existing (or journal-original) value. Unlike the old
+    /// cap-only helper this lets growth ceilings follow live usage upward.
+    fn apply_numeric_upper(&mut self, cgroup: &str, file: &str, desired: u64) -> io::Result<()> {
+        let current = read_cg_file(cgroup, file)?;
+        let base = self.base_value(cgroup, file, &current);
+        let mut target = desired;
+        if let Ok(orig) = base.trim().parse::<u64>()
+            && orig < target
+        {
+            target = orig;
+        }
+        let target_text = target.to_string();
+        if current.trim() != target_text {
+            self.apply_file(cgroup, file, &target_text, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Apply an upper `cpu.max` limit in either direction, preserving a
+    /// pre-existing stricter quota/period if any.
+    fn apply_cpu_max_upper(&mut self, cgroup: &str, quota: u64, period: u64) -> io::Result<()> {
+        let current = read_cg_file(cgroup, "cpu.max")?;
+        let base = self.base_value(cgroup, "cpu.max", &current);
+        let mut target = format!("{quota} {period}");
+        let mut parts = base.split_whitespace();
+        if let Ok(orig_quota) = parts.next().unwrap_or("max").parse::<u64>() {
+            let orig_period = parts
+                .next()
+                .and_then(|p| p.parse::<u64>().ok())
+                .unwrap_or(period);
+            if orig_quota as f64 / orig_period as f64 <= quota as f64 / period as f64 {
+                target = format!("{orig_quota} {orig_period}");
+            }
+        }
+        if current.trim() != target {
+            self.apply_file(cgroup, "cpu.max", &target, &[])?;
+        }
+        Ok(())
+    }
+
     /// Apply a hierarchical aggregate budget (for example `app.slice`) to bound
     /// the total memory/swap of all applications beneath it.
     fn apply_budget(&mut self, spec: &CgroupBudgetSpec) {
@@ -1783,17 +1822,8 @@ impl SurvivalActuator {
             let Some(bytes) = value else {
                 continue;
             };
-            match read_cg_file(cg, file) {
-                Ok(original) => {
-                    if let Some(desired) = cap_memory_value(&original, bytes)
-                        && let Err(e) = self.apply_file(cg, file, &desired, &[])
-                    {
-                        warn!(cgroup = cg, file, error = %e, "failed to apply aggregate budget");
-                    }
-                }
-                Err(e) => {
-                    debug!(cgroup = cg, file, error = %e, "aggregate budget file not available; skipped")
-                }
+            if let Err(e) = self.apply_numeric_upper(cg, file, bytes) {
+                debug!(cgroup = cg, file, error = %e, "aggregate budget file not available; skipped");
             }
         }
     }
@@ -1873,50 +1903,23 @@ impl SurvivalActuator {
         if let Some((quota, period)) = spec.cpu_max {
             if let Err(e) = self.ensure_controller(cg, "cpu") {
                 debug!(cgroup = cg, error = %e, "cpu controller unavailable for protected ceiling");
-            } else {
-                match read_cg_file(cg, "cpu.max") {
-                    Ok(original) => {
-                        if let Some(desired) = cap_cpu_max(&original, quota, period)
-                            && let Err(e) = self.apply_file(cg, "cpu.max", &desired, &[])
-                        {
-                            warn!(cgroup = cg, error = %e, "failed to apply protected cpu.max ceiling");
-                        }
-                    }
-                    Err(e) => debug!(cgroup = cg, error = %e, "cpu.max not readable; skipped"),
-                }
+            } else if let Err(e) = self.apply_cpu_max_upper(cg, quota, period) {
+                warn!(cgroup = cg, error = %e, "failed to apply protected cpu.max ceiling");
             }
         }
         if spec.memory_high_bytes.is_some() || spec.memory_max_bytes.is_some() {
             if let Err(e) = self.ensure_controller(cg, "memory") {
                 debug!(cgroup = cg, error = %e, "memory controller unavailable for protected ceiling");
             } else {
-                if let Some(bytes) = spec.memory_high_bytes {
-                    match read_cg_file(cg, "memory.high") {
-                        Ok(original) => {
-                            if let Some(desired) = cap_memory_value(&original, bytes)
-                                && let Err(e) = self.apply_file(cg, "memory.high", &desired, &[])
-                            {
-                                warn!(cgroup = cg, error = %e, "failed to apply protected memory.high ceiling");
-                            }
-                        }
-                        Err(e) => {
-                            debug!(cgroup = cg, error = %e, "memory.high not readable; skipped")
-                        }
-                    }
+                if let Some(bytes) = spec.memory_high_bytes
+                    && let Err(e) = self.apply_numeric_upper(cg, "memory.high", bytes)
+                {
+                    warn!(cgroup = cg, error = %e, "failed to apply protected memory.high ceiling");
                 }
-                if let Some(bytes) = spec.memory_max_bytes {
-                    match read_cg_file(cg, "memory.max") {
-                        Ok(original) => {
-                            if let Some(desired) = cap_memory_value(&original, bytes)
-                                && let Err(e) = self.apply_file(cg, "memory.max", &desired, &[])
-                            {
-                                warn!(cgroup = cg, error = %e, "failed to apply protected memory.max ceiling");
-                            }
-                        }
-                        Err(e) => {
-                            debug!(cgroup = cg, error = %e, "memory.max not readable; skipped")
-                        }
-                    }
+                if let Some(bytes) = spec.memory_max_bytes
+                    && let Err(e) = self.apply_numeric_upper(cg, "memory.max", bytes)
+                {
+                    warn!(cgroup = cg, error = %e, "failed to apply protected memory.max ceiling");
                 }
             }
         }
@@ -1955,43 +1958,35 @@ impl SurvivalActuator {
             debug!(cgroup = cg, error = %e, "memory controller unavailable for offender");
         }
 
-        // cpu.max
-        match read_cg_file(cg, "cpu.max") {
+        // cpu.weight: lower only (priority control instead of hard quota starvation)
+        match read_cg_file(cg, "cpu.weight") {
             Ok(original) => {
-                if let Some(desired) =
-                    cap_cpu_max(&original, spec.cpu_quota_usec, spec.cpu_period_usec)
-                    && let Err(e) = self.apply_file(cg, "cpu.max", &desired, &[])
+                let orig_val = original.trim().parse::<u32>().unwrap_or(100);
+                let desired = orig_val.min(spec.cpu_weight).max(1);
+                if desired < orig_val
+                    && let Err(e) = self.apply_file(cg, "cpu.weight", &desired.to_string(), &[])
                 {
-                    warn!(cgroup = cg, error = %e, "failed to apply cpu.max");
+                    warn!(cgroup = cg, error = %e, "failed to lower cpu.weight");
                 }
             }
-            Err(e) => debug!(cgroup = cg, error = %e, "cpu.max not readable; skipped"),
+            Err(e) => debug!(cgroup = cg, error = %e, "cpu.weight not readable; skipped"),
         }
 
-        // memory.high
-        match read_cg_file(cg, "memory.high") {
-            Ok(original) => {
-                if let Some(desired) = cap_memory_value(&original, spec.memory_high_bytes)
-                    && let Err(e) = self.apply_file(cg, "memory.high", &desired, &[])
-                {
-                    warn!(cgroup = cg, error = %e, "failed to apply memory.high");
-                }
-            }
-            Err(e) => debug!(cgroup = cg, error = %e, "memory.high not readable; skipped"),
+        // cpu.max: loose per-offender ceiling (bounded by any stricter original)
+        if let Err(e) = self.apply_cpu_max_upper(cg, spec.cpu_quota_usec, spec.cpu_period_usec) {
+            debug!(cgroup = cg, error = %e, "cpu.max not available; skipped");
+        }
+
+        // memory.high: growth ceiling that may follow live usage within originals
+        if let Err(e) = self.apply_numeric_upper(cg, "memory.high", spec.memory_high_bytes) {
+            debug!(cgroup = cg, error = %e, "memory.high not readable; skipped");
         }
 
         // optional memory.max
-        if let Some(max_bytes) = spec.memory_max_bytes {
-            match read_cg_file(cg, "memory.max") {
-                Ok(original) => {
-                    if let Some(desired) = cap_memory_value(&original, max_bytes)
-                        && let Err(e) = self.apply_file(cg, "memory.max", &desired, &[])
-                    {
-                        warn!(cgroup = cg, error = %e, "failed to apply memory.max");
-                    }
-                }
-                Err(e) => debug!(cgroup = cg, error = %e, "memory.max not readable; skipped"),
-            }
+        if let Some(max_bytes) = spec.memory_max_bytes
+            && let Err(e) = self.apply_numeric_upper(cg, "memory.max", max_bytes)
+        {
+            debug!(cgroup = cg, error = %e, "memory.max not readable; skipped");
         }
 
         // io.max (best effort: requires io controller along the ancestor chain)
@@ -2274,36 +2269,6 @@ fn controller_ancestors(cgroup: &str) -> Vec<String> {
     out
 }
 
-/// Apply `quota period` unless the existing `cpu.max` is already stricter.
-fn cap_cpu_max(original: &str, quota: u64, period: u64) -> Option<String> {
-    let mut parts = original.split_whitespace();
-    let first = parts.next().unwrap_or("max");
-    if let Ok(orig_quota) = first.parse::<u64>() {
-        let orig_period = parts
-            .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .unwrap_or(period);
-        // Compare normalized rates (quota / period).
-        if orig_quota as f64 / orig_period as f64 <= quota as f64 / period as f64 {
-            return None;
-        }
-    }
-    Some(format!("{quota} {period}"))
-}
-
-/// Apply a byte limit unless the existing value is already stricter; `"max"`
-/// is treated as unlimited.
-fn cap_memory_value(original: &str, desired: u64) -> Option<String> {
-    let trimmed = original.trim();
-    if trimmed != "max"
-        && let Ok(orig) = trimmed.parse::<u64>()
-        && orig <= desired
-    {
-        return None;
-    }
-    Some(desired.to_string())
-}
-
 /// Compute the cgroup control files that should remain journaled for `step`.
 fn desired_entry_keys(step: &SurvivalStep, devices: &[DeviceRef]) -> BTreeSet<(String, String)> {
     let mut keys = BTreeSet::new();
@@ -2345,6 +2310,7 @@ fn desired_entry_keys(step: &SurvivalStep, devices: &[DeviceRef]) -> BTreeSet<(S
         }
     }
     for offender in &step.offenders {
+        add(offender.cgroup.as_str(), "cpu.weight");
         add(offender.cgroup.as_str(), "cpu.max");
         add(offender.cgroup.as_str(), "memory.high");
         if offender.memory_max_bytes.is_some() {
@@ -2682,10 +2648,14 @@ mod tests {
             .iter()
             .find(|o| o.cgroup.as_str() == "/system.slice/aliyun.service")
             .unwrap();
-        assert!(session.cpu_quota_usec > 90_000);
-        assert_eq!(aliyun.cpu_quota_usec, 10_000);
+        // Offenders now share priority via cpu.weight with a loose per-app
+        // cpu.max ceiling (all cores minus reserve_cpus).
+        assert_eq!(session.cpu_quota_usec, 100_000);
+        assert_eq!(aliyun.cpu_quota_usec, 100_000);
         for o in &step.offenders {
             assert_eq!(o.cpu_period_usec, 100_000);
+            assert_eq!(o.cpu_weight, OFFENDER_CPU_WEIGHT);
+            assert!(o.cpu_weight < 100, "offender weight must be lowered");
             assert!(o.memory_high_bytes >= cfg.offender_memory_min_bytes);
             // memory.high is a growth ceiling, never below live usage.
             assert!(
@@ -3136,7 +3106,7 @@ mod tests {
         // Initial ceiling is live usage plus headroom: never below live usage,
         // otherwise the kernel would synchronously reclaim every desktop app.
         assert!(initial >= live, "budget must not start below live usage");
-        assert!(initial <= live + (512 << 20), "headroom should stay small");
+        assert!(initial <= live + (700 << 20), "headroom should stay small");
         for o in &step.offenders {
             assert!(o.memory_high_bytes <= initial);
         }
@@ -3575,22 +3545,6 @@ mod tests {
             vec!["/".to_string(), "/system.slice".to_string()]
         );
         assert_eq!(controller_ancestors("/foo"), vec!["/".to_string()]);
-    }
-
-    #[test]
-    fn cap_helpers_keep_stricter_values() {
-        assert_eq!(
-            cap_cpu_max("max 100000", 100_000, 100_000),
-            Some("100000 100000".to_string())
-        );
-        assert_eq!(cap_cpu_max("50000 100000", 100_000, 100_000), None);
-        assert_eq!(
-            cap_cpu_max("200000 100000", 100_000, 100_000),
-            Some("100000 100000".to_string())
-        );
-        assert_eq!(cap_memory_value("max", 1000), Some("1000".to_string()));
-        assert_eq!(cap_memory_value("500", 1000), None);
-        assert_eq!(cap_memory_value("2000", 1000), Some("1000".to_string()));
     }
 
     #[test]

@@ -919,6 +919,7 @@ fn offender_status(o: &OffenderSpec) -> OffenderStatus {
         cgroup: o.cgroup.as_str().to_string(),
         cpu_quota_usec: o.cpu_quota_usec,
         cpu_period_usec: o.cpu_period_usec,
+        cpu_weight: o.cpu_weight,
         memory_high_bytes: o.memory_high_bytes,
         memory_max_bytes: o.memory_max_bytes,
         io: o.io.as_ref().map(io_limit_status),

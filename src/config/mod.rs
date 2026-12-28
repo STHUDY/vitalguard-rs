@@ -15,7 +15,6 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/vitalguard-rs/config.toml";
 pub const DEFAULT_CONFIG_DIR: &str = "/etc/vitalguard-rs";
 pub const DEFAULT_SOCKET_PATH: &str = "/run/vitalguard-rs.sock";
 pub const DEFAULT_STATE_DIR: &str = "/run/vitalguard-rs";
-pub const DEFAULT_HISTORY_DIR: &str = "/var/lib/vitalguard-rs";
 
 pub const MIB: u64 = 1024 * 1024;
 
@@ -785,8 +784,6 @@ pub struct GeneralConfig {
     pub language: String,
     pub socket: PathBuf,
     pub state_dir: PathBuf,
-    /// 历史遥测目录（`status.json` 之外的 `history.jsonl` 存放处）。
-    pub history_dir: PathBuf,
     pub dry_run: bool,
 }
 
@@ -797,7 +794,6 @@ impl Default for GeneralConfig {
             language: "auto".to_string(),
             socket: PathBuf::from(DEFAULT_SOCKET_PATH),
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
-            history_dir: PathBuf::from(DEFAULT_HISTORY_DIR),
             dry_run: false,
         }
     }

@@ -15,4 +15,5 @@ pub mod core;
 pub mod daemon;
 pub mod guard;
 pub mod i18n;
+pub mod ipc;
 pub mod telemetry;

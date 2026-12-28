@@ -316,9 +316,11 @@ dirty_bytes = 268435456            # 256 MiB
 
 ## 3. IPC 协议
 
-- 传输：Unix domain stream socket `/run/vitalguard-rs.sock`，文件权限 `0600`，属主 root；daemon 启动时创建，退出时删除（若已存在且无监听则先清理陈旧 socket）。
+- 传输：Unix domain stream socket `/run/vitalguard-rs.sock`；daemon 启动时创建，退出时删除（若已存在且无监听则先清理陈旧 socket；若已有存活 daemon 则拒绝覆盖）。
+- 当前已实现**只读 GUI/IPC 查询**，socket 权限 `0666`（仅提供只读 status/history/ping，无控制命令）：`{"cmd":"status"}`、`{"cmd":"history","limit":5000}`、`{"cmd":"ping"}`；响应为 `{"ok":true,"protocol_version":1,"data":...}` 或 `{"ok":false,"protocol_version":1,"error":"..."}`。
+- 下文的控制命令（`protect`/`limit`/`pause`/`reload` 等）仍属规划中，启用时会使用受限权限（`0600`/`0660` + 权限组）并与只读查询隔离。
 - 编码：**JSON Lines**，客户端每行一个请求对象，服务端每行一个响应对象，UTF-8。
-- 并发：每连接一个线程，请求串行处理；慢客户端不影响主循环（主循环只通过 channel 交互）。
+- 并发：每连接一个线程，请求串行处理；慢客户端不影响主循环。
 
 请求：
 

@@ -400,7 +400,7 @@ trait Backend {
 | 路径 | 用途 | 生命周期 |
 |---|---|---|
 | `/etc/vitalguard-rs/config.toml` | 主配置（可选，缺省用内置默认值） | 持久 |
-| `/run/vitalguard-rs.sock` | CLI ↔ daemon IPC，权限 `0600 root:root` | 运行期 |
+| `/run/vitalguard-rs.sock` | CLI/GUI ↔ daemon 只读 IPC（当前权限 `0666`；未来控制通道改用受限权限） | 运行期 |
 | `/run/vitalguard-rs/survival-journal.json` | write-ahead 日志：原值快照 + 已施加条目，用于崩溃恢复 | 运行期（tmpfs） |
 | `/run/vitalguard-rs/daemon.lock` | 单实例 `flock` 锁 | 运行期 |
 | `/usr/bin/vitalguard-rs` | 二进制安装路径 | 持久 |

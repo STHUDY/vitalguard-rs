@@ -17,10 +17,11 @@ use crate::guard::survival::{
     IoLimitSpec, OffenderSpec, ProtectedLimitSpec, ProtectionSpec, SurvivalActuator,
     SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
 };
+use crate::ipc::{IpcServer, IpcState};
 use crate::telemetry::{
-    AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HistoryRecord, IoLimitStatus,
-    OffenderStatus, ProtectedLimitStatus, ProtectionStatus, RuntimeStatus, STATUS_SCHEMA_VERSION,
-    SurvivalStatus, SystemStatus, TelemetryWriter, now_unix_ms,
+    AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HISTORY_SAMPLE_INTERVAL,
+    HistoryRecord, IoLimitStatus, OffenderStatus, ProtectedLimitStatus, ProtectionStatus,
+    RuntimeStatus, STATUS_SCHEMA_VERSION, SurvivalStatus, SystemStatus, now_unix_ms,
 };
 
 #[derive(Debug, Clone)]
@@ -99,20 +100,25 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     };
 
     let started_at_unix_ms = now_unix_ms();
-    let mut telemetry = if opts.dry_run {
+    let ipc_state = IpcState::new();
+    let mut ipc_server = if opts.dry_run {
         None
     } else {
-        let writer = TelemetryWriter::new(&cfg.general.state_dir, &cfg.general.history_dir);
-        if let Err(e) = writer.append_history(&HistoryRecord::event(
+        ipc_state.push_history(HistoryRecord::event(
             "daemon_started",
             "idle",
             Vec::new(),
             Vec::new(),
             None,
-        )) {
-            warn!(error = %e, path = %writer.history_path().display(), "failed to append telemetry history");
-        }
-        Some(writer)
+        ));
+        let server =
+            IpcServer::start(&cfg.general.socket, ipc_state.clone()).with_context(|| {
+                format!(
+                    "failed to start read-only IPC socket {}",
+                    cfg.general.socket.display()
+                )
+            })?;
+        Some(server)
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -131,6 +137,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
 
     let mut next_tick = Instant::now();
     let mut last_active_targets: Option<Vec<String>> = None;
+    let mut last_history_sample: Option<Instant> = None;
     'outer: loop {
         let tick_start = Instant::now();
         let snapshot = match collector.collect(tick_start) {
@@ -170,7 +177,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                     &snapshot.devices,
                 );
 
-                if let Some(writer) = telemetry.as_mut() {
+                if !opts.dry_run {
                     let now_unix = now_unix_ms();
                     let offender_paths: Vec<String> = step
                         .offenders
@@ -178,7 +185,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                         .map(|o| o.cgroup.as_str().to_string())
                         .collect();
                     if step.newly_engaged {
-                        let _ = writer.append_history(&HistoryRecord::event(
+                        ipc_state.push_history(HistoryRecord::event(
                             "engaged",
                             step.state.to_string(),
                             step.reasons.clone(),
@@ -191,7 +198,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                             .as_ref()
                             .is_some_and(|previous| previous != &offender_paths)
                     {
-                        let _ = writer.append_history(&HistoryRecord::event(
+                        ipc_state.push_history(HistoryRecord::event(
                             "targets_changed",
                             step.state.to_string(),
                             step.reasons.clone(),
@@ -200,7 +207,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                         ));
                     }
                     if step.released {
-                        let _ = writer.append_history(&HistoryRecord::event(
+                        ipc_state.push_history(HistoryRecord::event(
                             "released",
                             step.state.to_string(),
                             Vec::new(),
@@ -225,13 +232,17 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                         started_at_unix_ms,
                         tick_start,
                         now_unix,
-                        writer,
+                        &cfg.general.socket,
                     );
-                    if let Err(e) = writer.write_status(&status) {
-                        warn!(error = %e, path = %writer.status_path().display(), "failed to write runtime status");
-                    }
-                    if writer.sample_due(tick_start) {
-                        let sample = HistoryRecord::Sample {
+                    ipc_state.update_status(status.clone());
+                    let sample_due = last_history_sample
+                        .map(|last| {
+                            tick_start.saturating_duration_since(last) >= HISTORY_SAMPLE_INTERVAL
+                        })
+                        .unwrap_or(true);
+                    if sample_due {
+                        last_history_sample = Some(tick_start);
+                        ipc_state.push_history(HistoryRecord::Sample {
                             ts: now_unix,
                             state: status.survival.state.clone(),
                             cpu_psi_some_avg10: status.system.cpu_psi_some_avg10,
@@ -242,10 +253,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                             protected_cgroups: status.protected_cgroups.len(),
                             offenders: status.offenders.len(),
                             applied_limits: status.applied_limits.len(),
-                        };
-                        if let Err(e) = writer.append_history(&sample) {
-                            warn!(error = %e, "failed to append telemetry sample");
-                        }
+                        });
                     }
                 }
             }
@@ -284,15 +292,17 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     if let Some(actuator) = survival_actuator.as_mut() {
         actuator.restore_all();
     }
-    if let Some(writer) = telemetry.as_ref() {
-        let _ = writer.append_history(&HistoryRecord::event(
+    if !opts.dry_run {
+        ipc_state.push_history(HistoryRecord::event(
             "daemon_stopped",
             "idle",
             Vec::new(),
             Vec::new(),
             None,
         ));
-        writer.remove_status();
+    }
+    if let Some(server) = ipc_server.take() {
+        drop(server);
     }
     info!("vitalguard-rs daemon stopped");
     Ok(())
@@ -310,7 +320,7 @@ fn build_runtime_status(
     started_at_unix_ms: u64,
     now_instant: Instant,
     now_unix_ms: u64,
-    writer: &TelemetryWriter,
+    socket_path: &Path,
 ) -> RuntimeStatus {
     let mem = snapshot.memory;
     let system = SystemStatus {
@@ -388,8 +398,7 @@ fn build_runtime_status(
             started_at_unix_ms,
             dry_run: opts.dry_run,
             interval_ms: writer_interval_ms(cfg),
-            state_dir: cfg.general.state_dir.display().to_string(),
-            history_path: writer.history_path().display().to_string(),
+            socket: socket_path.display().to_string(),
             config_files: opts
                 .config_files
                 .iter()

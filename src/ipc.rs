@@ -1,0 +1,417 @@
+//! Read-only IPC server for GUI clients.
+//!
+//! Protocol: Unix domain stream socket (default `/run/vitalguard-rs.sock`),
+//! JSON Lines requests and responses.
+//!
+//! Request examples:
+//! - `{"cmd":"status"}`
+//! - `{"cmd":"history","limit":5000}`
+//! - `{"cmd":"ping"}`
+//!
+//! Response:
+//! - `{"ok":true,"protocol_version":1,"data":...}`
+//! - `{"ok":false,"protocol_version":1,"error":"..."}`
+//!
+//! Only read-only status/history queries are exposed; no control commands.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+
+use crate::telemetry::{HistoryRecord, RuntimeStatus, STATUS_SCHEMA_VERSION};
+
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_MAX_HISTORY_RECORDS: usize = 20_000;
+const MAX_REQUEST_LINE_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Default)]
+pub struct IpcState {
+    inner: Arc<Mutex<IpcData>>,
+}
+
+#[derive(Default)]
+struct IpcData {
+    status: Option<RuntimeStatus>,
+    history: VecDeque<HistoryRecord>,
+}
+
+impl IpcState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update_status(&self, status: RuntimeStatus) {
+        if let Ok(mut data) = self.inner.lock() {
+            data.status = Some(status);
+        }
+    }
+
+    pub fn push_history(&self, record: HistoryRecord) {
+        if let Ok(mut data) = self.inner.lock() {
+            data.history.push_back(record);
+            while data.history.len() > DEFAULT_MAX_HISTORY_RECORDS {
+                data.history.pop_front();
+            }
+        }
+    }
+
+    pub fn status(&self) -> Option<RuntimeStatus> {
+        self.inner.lock().ok().and_then(|data| data.status.clone())
+    }
+
+    pub fn history(&self, limit: usize) -> Vec<HistoryRecord> {
+        let Ok(data) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let take = limit.max(1).min(data.history.len());
+        data.history
+            .iter()
+            .skip(data.history.len() - take)
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum IpcRequest {
+    Status,
+    History {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Ping,
+}
+
+#[derive(Debug, Serialize)]
+struct IpcResponse {
+    ok: bool,
+    protocol_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl IpcResponse {
+    fn ok(data: Value) -> Self {
+        Self {
+            ok: true,
+            protocol_version: IPC_PROTOCOL_VERSION,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            protocol_version: IPC_PROTOCOL_VERSION,
+            data: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+fn handle_request(state: &IpcState, line: &str) -> IpcResponse {
+    let request: IpcRequest = match serde_json::from_str(line.trim()) {
+        Ok(request) => request,
+        Err(e) => return IpcResponse::error(format!("invalid request: {e}")),
+    };
+    match request {
+        IpcRequest::Status => match state.status() {
+            Some(status) => match serde_json::to_value(&status) {
+                Ok(value) => IpcResponse::ok(value),
+                Err(e) => IpcResponse::error(format!("failed to serialize status: {e}")),
+            },
+            None => IpcResponse::error("status snapshot is not available yet"),
+        },
+        IpcRequest::History { limit } => {
+            let limit = limit.unwrap_or(5000).clamp(1, DEFAULT_MAX_HISTORY_RECORDS);
+            let records = state.history(limit);
+            match serde_json::to_value(&records) {
+                Ok(value) => IpcResponse::ok(value),
+                Err(e) => IpcResponse::error(format!("failed to serialize history: {e}")),
+            }
+        }
+        IpcRequest::Ping => IpcResponse::ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": IPC_PROTOCOL_VERSION,
+            "schema_version": STATUS_SCHEMA_VERSION,
+        })),
+    }
+}
+
+fn handle_connection(mut stream: UnixStream, state: IpcState) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let Ok(read_half) = stream.try_clone() else {
+        return;
+    };
+    // Bound the request line size for safety against malformed clients.
+    let mut reader = BufReader::new(read_half.take(MAX_REQUEST_LINE_BYTES));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let response = handle_request(&state, &line);
+                let Ok(mut text) = serde_json::to_string(&response) else {
+                    break;
+                };
+                text.push('\n');
+                if stream.write_all(text.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Unlink a stale socket; refuse to steal a socket that is still accepting
+/// connections (another daemon is already running).
+fn prepare_socket_path(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "IPC socket {} is already in use by another daemon",
+                    path.display()
+                ),
+            ));
+        }
+        fs::remove_file(path)?;
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct IpcServer {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IpcServer {
+    /// Bind `path` and serve read-only IPC queries on a background thread.
+    ///
+    /// Socket permissions are 0666 because the exposed protocol is read-only
+    /// (no control commands). A future control socket should use restricted
+    /// permissions.
+    pub fn start(path: &Path, state: IpcState) -> io::Result<Self> {
+        prepare_socket_path(path)?;
+        let listener = UnixListener::bind(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_path = path.to_path_buf();
+        let thread = thread::Builder::new()
+            .name("vitalguard-rs-ipc".to_string())
+            .spawn(move || {
+                debug!(path = %thread_path.display(), "read-only IPC socket listening");
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let state = state.clone();
+                            let _ = thread::Builder::new()
+                                .name("vitalguard-rs-ipc-conn".to_string())
+                                .spawn(move || handle_connection(stream, state));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "IPC accept failed");
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_socket(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "vitalguard-rs-ipc-{label}-{}-{id}.sock",
+            std::process::id()
+        ))
+    }
+
+    fn sample_status() -> RuntimeStatus {
+        RuntimeStatus {
+            schema_version: STATUS_SCHEMA_VERSION,
+            updated_at_unix_ms: 123,
+            daemon: crate::telemetry::DaemonStatus {
+                pid: 42,
+                started_at_unix_ms: 100,
+                dry_run: false,
+                interval_ms: 1000,
+                socket: "/run/vitalguard-rs.sock".to_string(),
+                config_files: vec!["/etc/vitalguard-rs/10-system.toml".to_string()],
+            },
+            system: crate::telemetry::SystemStatus {
+                mem_total_kb: 1000,
+                mem_available_kb: 500,
+                mem_free_kb: 300,
+                dirty_kb: 1,
+                writeback_kb: 0,
+                swap_total_kb: 0,
+                swap_free_kb: 0,
+                io_psi_some_avg10: 0.1,
+                io_psi_full_avg10: 0.0,
+                cpu_psi_some_avg10: Some(2.0),
+                cpu_psi_full_avg10: Some(0.0),
+                memory_psi_some_avg10: Some(0.0),
+                memory_psi_full_avg10: Some(0.0),
+                devices: vec![],
+            },
+            survival: crate::telemetry::SurvivalStatus {
+                state: "idle".to_string(),
+                reasons: vec![],
+                active_since_unix_ms: None,
+                rearm_remaining_secs: 0,
+                enabled: true,
+            },
+            protected_cgroups: vec!["/system.slice/ssh.service".to_string()],
+            protection: vec![],
+            protected_limits: vec![],
+            offenders: vec![],
+            applied_limits: vec![],
+        }
+    }
+
+    fn request(path: &Path, request: Value) -> Value {
+        let mut stream = UnixStream::connect(path).expect("connect socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let line = serde_json::to_string(&request).unwrap();
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut response = String::new();
+        reader.read_line(&mut response).unwrap();
+        serde_json::from_str(response.trim()).expect("parse response")
+    }
+
+    #[test]
+    fn serves_status_and_history_over_unix_socket() {
+        let path = temp_socket("status");
+        let state = IpcState::new();
+        state.update_status(sample_status());
+        state.push_history(HistoryRecord::event(
+            "engaged",
+            "active",
+            vec!["psi_cpu_some=50%".to_string()],
+            vec!["/system.slice/job.service".to_string()],
+            None,
+        ));
+        state.push_history(HistoryRecord::Event {
+            ts: 2,
+            event: "released".to_string(),
+            state: "idle".to_string(),
+            reasons: vec![],
+            offenders: vec![],
+            message: None,
+        });
+        let server = IpcServer::start(&path, state).expect("start IPC server");
+        assert_eq!(server.path(), path.as_path());
+
+        let status = request(&path, json!({"cmd": "status"}));
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["data"]["survival"]["state"], "idle");
+        assert_eq!(status["data"]["daemon"]["pid"], 42);
+
+        let history = request(&path, json!({"cmd": "history", "limit": 10}));
+        assert_eq!(history["ok"], true);
+        assert_eq!(history["data"].as_array().unwrap().len(), 2);
+        assert_eq!(history["data"][0]["event"], "engaged");
+
+        let limited = request(&path, json!({"cmd": "history", "limit": 1}));
+        assert_eq!(limited["data"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["data"][0]["event"], "released");
+
+        let ping = request(&path, json!({"cmd": "ping"}));
+        assert_eq!(ping["ok"], true);
+        assert_eq!(ping["data"]["protocol_version"], IPC_PROTOCOL_VERSION);
+
+        drop(server);
+        assert!(!path.exists(), "socket file should be removed on drop");
+    }
+
+    #[test]
+    fn rejects_invalid_request_and_unavailable_status() {
+        let path = temp_socket("invalid");
+        let state = IpcState::new();
+        let server = IpcServer::start(&path, state).expect("start IPC server");
+
+        let bad = request(&path, json!({"cmd": "bogus"}));
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().unwrap().contains("invalid request"));
+
+        let status = request(&path, json!({"cmd": "status"}));
+        assert_eq!(status["ok"], false);
+        assert!(status["error"].as_str().unwrap().contains("not available"));
+
+        drop(server);
+    }
+
+    #[test]
+    fn refuses_to_replace_live_socket() {
+        let path = temp_socket("live");
+        let first = IpcServer::start(&path, IpcState::new()).expect("first server");
+        let err = IpcServer::start(&path, IpcState::new()).expect_err("must refuse live socket");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        drop(first);
+        let _ = fs::remove_file(&path);
+    }
+}

@@ -79,10 +79,10 @@ impl ProcessLevel {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Critical => "关键保护",
+            Self::Critical => "保护名单",
             Self::Throttle => "优先限制",
-            Self::Normal => "普通（默认）",
-            Self::BaseCritical => "其他文件保护",
+            Self::Normal => "不设置",
+            Self::BaseCritical => "其他文件规则",
         }
     }
 
@@ -119,9 +119,9 @@ impl ProcessFilter {
     fn label(self) -> &'static str {
         match self {
             Self::All => "全部",
-            Self::Critical => "受保护",
+            Self::Critical => "保护名单",
             Self::Throttle => "优先限制",
-            Self::Normal => "普通",
+            Self::Normal => "未设置",
         }
     }
 }
@@ -279,16 +279,18 @@ impl ProtectionLevel {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Light => "轻度保护",
-            Self::Balanced => "均衡保护",
-            Self::Strict => "严格保护",
+            Self::Light => "轻度",
+            Self::Balanced => "均衡",
+            Self::Strict => "严格",
             Self::Custom => "自定义",
         }
     }
 
     fn desc(self) -> &'static str {
         match self {
-            Self::Light => "更晚触发、更宽松的限制；适合高性能桌面或对性能最敏感的场景。",
+            Self::Light => {
+                "更晚触发、更宽松的限制；适合高性能桌面。这只是全局预设，不影响单个程序写入哪个文件。"
+            }
             Self::Balanced => "默认推荐值：在响应速度、平滑退出与系统开销之间平衡。",
             Self::Strict => "更早触发、更紧的限制与更长的平滑退出；适合小内存或高压力主机。",
             Self::Custom => "当前参数由你手动调整，保存后由守护进程校验并生效。",
@@ -2364,31 +2366,28 @@ impl App {
     }
 
     fn effective_level(&self, comm: &str) -> (String, Color) {
-        let file_label = |path: Option<String>, fallback: &str| -> String {
-            let name = path
-                .as_deref()
-                .and_then(|p| p.rsplit('/').next())
-                .map(|n| truncate(n, 20))
-                .unwrap_or_else(|| fallback.to_string());
-            format!("{name}（只读）")
+        let short_name = |path: Option<&str>, fallback: &str| -> String {
+            path.and_then(|p| p.rsplit('/').next())
+                .map(|n| truncate(n, 18))
+                .unwrap_or_else(|| fallback.to_string())
         };
+        let current = short_name(self.process_target.as_deref(), "当前文件");
         match self.level_of(comm) {
-            ProcessLevel::BaseCritical => (
-                file_label(self.base_critical_source(comm), "其他文件保护"),
-                C_GREEN,
-            ),
-            ProcessLevel::Critical => ("关键保护".to_string(), C_CYAN),
-            ProcessLevel::Throttle => ("优先限制".to_string(), C_AMBER),
+            ProcessLevel::BaseCritical => {
+                let source = self.base_critical_source(comm);
+                let name = short_name(source.as_deref(), "其他文件");
+                (format!("{name}：保护名单（只读）"), C_GREEN)
+            }
+            ProcessLevel::Critical => (format!("{current}：保护名单"), C_CYAN),
+            ProcessLevel::Throttle => (format!("{current}：优先限制"), C_AMBER),
             ProcessLevel::Normal => {
                 if let Some(source) = self.base_throttle_source(comm) {
-                    (
-                        format!("{} · 优先限制", file_label(Some(source), "其他文件")),
-                        C_AMBER,
-                    )
+                    let name = short_name(Some(&source), "其他文件");
+                    (format!("{name}：优先限制（只读）"), C_AMBER)
                 } else if self.process_files.is_empty() && self.is_base_bulk(comm) {
-                    ("其他文件 · 优先限制".to_string(), C_AMBER)
+                    ("其他文件：优先限制（只读）".to_string(), C_AMBER)
                 } else {
-                    ("普通（默认）".to_string(), C_MUTED_2)
+                    ("未设置独立规则".to_string(), C_MUTED_2)
                 }
             }
         }
@@ -2442,7 +2441,7 @@ impl App {
                     column![
                         text("PROCESS SETTINGS").size(11).color(C_CYAN),
                         text("进程设置").size(21).color(C_TEXT),
-                        text("查看运行中的全部进程，并从左侧选择一个程序，在右侧单独设置。规则只写入上方选择的写入目标文件；来自其他配置文件的规则会显示“文件名（只读）”，切换目标即可编辑。")
+                        text("查看运行中的全部进程，并从左侧选择一个程序，在右侧设置是否把它写入当前配置文件。规则只写入上方选择的写入目标；来自其他配置文件的规则会显示“来源文件：规则（只读）”，切换目标即可编辑。")
                             .size(12)
                             .color(C_MUTED),
                     ]
@@ -2450,14 +2449,14 @@ impl App {
                     .width(Fill),
                     column![
                         row![
-                            badge(&format!("受保护 {crit_effective}"), C_CYAN),
+                            badge(&format!("保护名单 {crit_effective}"), C_CYAN),
                             badge(&format!("优先限制 {throttle_effective}"), C_AMBER),
-                            badge(&format!("普通 {normal_effective}"), C_MUTED),
+                            badge(&format!("未设置 {normal_effective}"), C_MUTED),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                         text(format!(
-                            "当前写入目标（{}）中的规则：关键保护 {} · 优先限制 {}",
+                            "当前目标 {} 文件内：保护名单 {} 条 · 优先限制 {} 条",
                             current_target_name,
                             self.selected.len(),
                             self.throttle_selected.len()
@@ -2602,8 +2601,9 @@ impl App {
                     row![
                         badge(level.label(), level.tone()),
                         text(match level {
-                            ProcessLevel::Critical | ProcessLevel::Throttle => "写入当前目标文件",
-                            _ => "不写入规则",
+                            ProcessLevel::Critical => "写入当前文件的 critical_processes",
+                            ProcessLevel::Throttle => "写入当前文件的 bulk 规则",
+                            _ => "不写入当前文件",
                         })
                         .size(10.5)
                         .color(C_MUTED_2),
@@ -2624,12 +2624,12 @@ impl App {
         col = col.push(
             container(
                 column![
-                    text("三种可选设置的含义").size(12.5).color(C_CYAN),
+                    text("可以对当前文件做的三种操作（不是等级）").size(12.5).color(C_CYAN),
                     row(legend_cards)
                         .spacing(10)
                         .align_y(Alignment::Start)
                         .width(Fill),
-                    text("这三项只描述是否向当前写入目标添加规则。“文件名（只读）”只表示规则来自其他配置文件，不是另一个保活等级；把顶部写入目标切换到该文件后即可编辑。")
+                    text("这三项是相互独立的写入动作：加入保护名单 / 标记优先限制 / 不写入，而不是从高到低的等级。列表中显示“来源文件：规则（只读）”只表示该规则已经在另一个配置文件里，切换顶部写入目标过去即可修改。")
                         .size(10.5)
                         .color(C_MUTED_2),
                 ]
@@ -2770,7 +2770,7 @@ impl App {
         // Right column: detail + custom/managed rules
         let mut detail_col = column![].spacing(9).width(Fill);
         detail_col = detail_col.push(
-            text(format!("单独设置（写入 {}）", current_target_name))
+            text(format!("在 {} 中设置此进程", current_target_name))
                 .size(14)
                 .color(C_TEXT),
         );
@@ -2844,12 +2844,12 @@ impl App {
                     container(
                         column![
                             text(format!(
-                                "只读来源：该进程的保护规则写在 {source_name} 的 [protection].critical_processes 中，当前写入目标是 {current_target_name}，所以这里不能直接修改。"
+                                "只读来源：该进程已在 {source_name} 的保护名单（critical_processes）中，当前写入目标是 {current_target_name}，所以这里不能直接修改。"
                             ))
                             .size(12)
                             .color(C_GREEN),
                             text(format!(
-                                "把写入目标切换到 {source_name} 后，这条规则就会变成可编辑的“关键保护”，可修改或取消；保存前不会影响其他文件。"
+                                "把写入目标切换到 {source_name} 后，就可以在“保护名单”里修改或移除这条规则；保存前不会影响其他文件。"
                             ))
                             .size(11)
                             .color(C_MUTED),
@@ -2911,7 +2911,7 @@ impl App {
                 container(
                     column![
                         text("请从左侧进程列表选择一个进程").size(12.5).color(C_TEXT),
-                        text("选中后可以查看进程详情并单独设置（关键保护 / 优先限制 / 普通）；若规则来自其他文件会显示只读来源。")
+                        text("选中后可以查看进程详情，并选择是否把它加入当前文件的保护名单、标记为优先限制，或不做设置；若规则来自其他文件会显示只读来源。")
                             .size(11)
                             .color(C_MUTED),
                     ]
@@ -2940,7 +2940,7 @@ impl App {
                     .size(12)
                     .width(Fill),
                 row![
-                    button(text("加为关键保护").size(11.5).color(C_CYAN))
+                    button(text("加入保护名单").size(11.5).color(C_CYAN))
                         .padding([7, 11])
                         .style(secondary_button)
                         .on_press(Message::AddCustom(ProcessLevel::Critical)),
@@ -3053,7 +3053,7 @@ impl App {
         let mut base_col = column![
             row![
                 text(format!(
-                    "其他配置文件中的保护规则（只读） · {}",
+                    "其他配置文件中的保护名单（只读） · {}",
                     base_patterns.len()
                 ))
                     .size(12.5)
@@ -3068,7 +3068,7 @@ impl App {
             .align_y(Alignment::Center)
             .width(Fill),
             text(format!(
-                "这些规则来自当前写入目标 {} 之外的其他配置文件，在列表中显示为“文件名（只读）”。它们和“关键保护”效果相同，只是不在当前编辑的文件里；把写入目标切换到对应文件即可编辑。",
+                "这些只是写在当前写入目标 {} 之外其他配置文件里的保护名单，效果与在当前文件中加入保护名单完全相同；把写入目标切换到对应文件即可编辑。",
                 current_target_name
             ))
             .size(11)
@@ -3165,14 +3165,14 @@ impl App {
                     column![
                         text("KEEPALIVE STRATEGY").size(11).color(C_CYAN),
                         text("全局保活策略").size(21).color(C_TEXT),
-                        text("全局保护等级只决定默认触发阈值、释放迟滞与限制强度；单个程序的策略在“进程设置”页单独设置。")
+                        text("这里配置的是全局触发阈值、释放迟滞与限制力度预设，不是单个程序的选项；单个程序写入哪个配置文件在“进程设置”页设置。")
                             .size(12)
                             .color(C_MUTED),
                     ]
                     .spacing(4)
                     .width(Fill),
                     column![
-                        text(format!("当前预设：{}", self.protection_level.label()))
+                        text(format!("当前全局预设：{}", self.protection_level.label()))
                             .size(12)
                             .color(C_TEXT),
                         text(format!("生效配置 {}", status.daemon.gui_config_path))
@@ -3277,7 +3277,7 @@ impl App {
             container(
                 column![
                     row![
-                        text("预设保护等级").size(12).color(C_TEXT),
+                        text("全局保活强度预设").size(12).color(C_TEXT),
                         space::horizontal().width(Fill),
                         text(self.protection_level.desc()).size(11.5).color(C_MUTED),
                     ]
@@ -3374,7 +3374,7 @@ impl App {
 
         column![
             col,
-            text("提示：预设只是快捷组合，选择后仍可手动修改任意参数（会切换为“自定义”）；所有修改都需管理员密码认证后由 root 守护进程校验并原子写入。")
+            text("提示：这里的“轻度 / 均衡 / 严格”只是全局触发与限制力度的快捷组合，不是进程设置里的等级；选择后仍可手动修改任意参数。所有修改都需管理员密码认证后由 root 守护进程校验并原子写入。")
                 .size(11)
                 .color(C_MUTED_2),
         ]
@@ -4477,16 +4477,16 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
 fn level_description(level: ProcessLevel) -> &'static str {
     match level {
         ProcessLevel::Critical => {
-            "写入当前目标文件的 [protection].critical_processes；永不被限制，资源紧张时提升 CPU 权重与内存保底"
+            "写入当前文件的 [protection].critical_processes：资源紧张时也永不被限制，并提高 CPU 权重与内存保底"
         }
         ProcessLevel::Throttle => {
-            "写入当前目标文件的 [[priority.rules]]（class = bulk）；压力出现时优先成为限制对象"
+            "写入当前文件的 [[priority.rules]]（class = bulk）：系统压力大时优先对它施加限制"
         }
         ProcessLevel::Normal => {
-            "不向当前目标文件写入规则；跟随全局策略（其他配置文件中的规则仍然生效）"
+            "不向当前文件写入任何规则；其他文件已有的规则继续生效，否则按全局策略处理"
         }
         ProcessLevel::BaseCritical => {
-            "来自当前写入目标之外的其他配置文件，只读；切换到该文件即可编辑，它不是另一个保活等级"
+            "这条规则已在其他配置文件中，只读；切换到来源文件作为写入目标后即可修改"
         }
     }
 }

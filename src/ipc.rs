@@ -70,7 +70,7 @@ pub fn fetch_processes() -> Result<Vec<ProcessInfoStatus>, String> {
     serde_json::from_value(data).map_err(|e| format!("解析进程列表失败: {e}"))
 }
 
-/// Save per-file process strategy rules ("关键保护" / "优先限制") into the
+/// Save per-file process rules ("保护名单" / "优先限制") into the
 /// chosen config file through pkexec; the root daemon validates and hot-reloads.
 pub fn save_process_rules(
     path: String,

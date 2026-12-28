@@ -99,8 +99,8 @@
         </svg>
       </div>
       <div>
-        <div class="brand-name">保活卫士</div>
-        <div class="brand-sub">vitalguard-rs</div>
+        <div class="brand-name">vitalguard-rs</div>
+        <div class="brand-sub">Desktop GUI</div>
       </div>
     </div>
 

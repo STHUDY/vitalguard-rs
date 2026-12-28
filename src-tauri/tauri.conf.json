@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "保活卫士 · vitalguard-rs",
+        "title": "vitalguard-rs",
         "width": 1240,
         "height": 820,
         "minWidth": 960,

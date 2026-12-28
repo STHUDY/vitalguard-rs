@@ -9,17 +9,22 @@
 - 通讯方式：Unix domain stream socket（默认 `/run/vitalguard-rs.sock`），JSON Lines：
   - `{"cmd":"status"}`：当前运行状态、保活状态、已施加限制；
   - `{"cmd":"history","limit":4000}`：历史事件与周期采样；
-  - `{"cmd":"processes"}`：当前运行进程列表；
-  - `{"cmd":"set_protected_processes","processes":[...]}`：保存 GUI 管理的保活进程（仅 root 或活跃桌面会话用户允许；由 root daemon 校验后写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载）；
+  - `{"cmd":"processes"}`：当前运行进程列表（含分类与优先级类）；
+  - `{"cmd":"set_protection_settings", ...}`：保存逐程序保活等级（`processes`=关键保护、`throttle_processes`=优先限制/`bulk`）及/或 `survival` 策略参数；三个字段均可选，仅更新提供的部分；仅 root 可调用，由 root daemon 校验后写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载；
+  - `{"cmd":"list_config_files"}` / `{"cmd":"read_config_file","path":"..."}`：列出/读取配置目录下的 `.toml` 文件；
+  - `{"cmd":"write_config_file","path":"...","content":"..."}`：原子写入任意允许的配置文件（仅 root；daemon 校验合并配置，失败自动回滚）；
   - `{"cmd":"ping"}`。
+- 所有写入操作均由 GUI 通过 `pkexec <vitalguard-rs-gui> --apply-protection <socket>` 弹出管理员认证，再以 root 身份通过 IPC 提交给 daemon；GUI 本身不直接写 `/etc`，且仅允许从 root 拥有且不可被普通用户修改的路径运行认证助手。
 - 不通过只读共享文件通讯。
 - 可通过环境变量 `VITALGUARD_SOCKET` 覆盖 socket 路径。
 
 ## 功能
 
 - **总览**：保活状态、触发原因、CPU/内存/I/O PSI、可用内存、受压与保护对象数量、最近事件；
+- **保活进程**：运行进程按 comm 聚合展示，每个程序可单独点选保活等级（关键保护 / 优先限制 / 普通），支持搜索、按等级筛选、自定义匹配规则、基础保护只读标记；保存仅提交进程等级，需管理员密码并热加载；
+- **保活策略**：独立页面配置全局保护等级预设与全部详细参数（采样/阈值、迟滞与分级释放、限制强度、`app.slice` 聚合预算、I/O 上限及开关），保存仅提交 `[survival]`，与进程等级互不干扰；
+- **配置文件**：列出并编辑守护进程加载的任意 `.toml` 配置文件（含新建与重新读取），保存经 pkexec + daemon 校验合并配置后原子写入，失败自动回滚；
 - **当前限制**：已施加的 cgroup 控制文件、当前值、原始值、offender、保护性上限、受保护 cgroup 名单；
-- **保活进程**：运行进程按 comm 聚合展示，支持搜索、勾选、自定义匹配规则、保存并热加载；
 - **历史记录**：自绘 PSI 压力曲线、可用内存趋势、保活/释放事件时间线，支持 15 分钟到全部时间范围切换；
 - **自定义标题栏**：无边框窗口，系统标题栏由应用顶部导航栏替代，支持拖拽移动、双击最大化及最小化/最大化/关闭按钮，右下角可拖拽调整大小；
 - **通知设置**：以当前用户身份读写 `~/.config/vitalguard-rs/setting.json`，配置总开关、桌面通知、进入保活/退出还原通知；保存时保留其它未知字段，并支持重新读取；

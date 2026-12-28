@@ -12,6 +12,11 @@
 | Debian / apt | `vitalguard-rs_0.2.0-1_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
 | RPM / yum / dnf | `vitalguard-rs-0.2.0-1.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
 | 普通二进制 | `vitalguard-rs-0.2.0-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
+| GUI（Arch / pacman） | `vitalguard-rs-gui-0.2.0-1-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>`，依赖 `vitalguard-rs` |
+| GUI（Debian / apt） | `vitalguard-rs-gui_0.2.0-1_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>`，依赖 `vitalguard-rs` |
+| GUI（普通二进制） | `vitalguard-rs-gui-0.2.0-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后运行 `./scripts/install-desktop.sh` 可选注册图标/桌面入口 |
+
+0.2.0 起，主仓库发布树在 `gui/` 目录同时包含 `vitalguard-rs-gui` 完整源码（独立 orphan 分支 `vitalguard-rs-gui` 同步维护，版本与主程序统一）。GUI 包依赖主程序包 `vitalguard-rs`，请一起安装；GUI 以当前普通用户身份运行，通过 Unix socket 与 daemon 通讯。
 
 系统安装包（Arch / deb / rpm）会自动创建 `/etc/vitalguard-rs/` 并放入基础配置（`10-system.toml`、`20-desktop.toml`）；systemd unit 使用 `-c /etc/vitalguard-rs` 加载整个目录，因此后续在 `/etc/vitalguard-rs/` 下新增 `*.toml` 文件后重启服务即可生效，无需修改 unit。桌面通知由每个用户自己的 `~/.config/vitalguard-rs/setting.json` 控制（示例见 `config/setting.json.example`）；需要安装 `notify-send`（Arch：`libnotify`，Debian/Ubuntu：`libnotify-bin`，Fedora/RHEL：`libnotify`）和 `runuser`（`util-linux`），未安装或用户未创建 `setting.json` 时不发送通知，仅记录调试日志、不影响保活功能。
 
@@ -45,6 +50,17 @@ systemctl status vitalguard-rs
 | `/usr/share/licenses/vitalguard-rs/LICENSE` | 许可证 | Arch 放此处 |
 
 `/etc/vitalguard-rs/`、`/usr/share/vitalguard-rs/locales/`、`/usr/share/doc/vitalguard-rs/` 等目录会随文件一并创建。
+
+### 2.1.1 GUI 安装包放入的文件
+
+| 路径 | 内容 | 说明 |
+|---|---|---|
+| `/usr/bin/vitalguard-rs-gui` | Iced 桌面 GUI | 所有 GUI 安装包相同 |
+| `/usr/share/applications/vitalguard-rs-gui.desktop` | 桌面入口 | 任务栏/应用菜单显示图标与启动项 |
+| `/usr/share/icons/hicolor/{16..512}x{...}/apps/vitalguard-rs-gui.png` | 多尺寸应用图标 | 另含 `scalable/apps/vitalguard-rs-gui.svg` |
+| `/usr/share/doc/vitalguard-rs-gui/README.md` | GUI 说明 | 许可证位于 `/usr/share/licenses/vitalguard-rs-gui/LICENSE`（Arch）或同目录（Debian） |
+
+GUI 包不包含 systemd 服务；运行依赖主程序包提供的 `vitalguard-rs.service` 与 `/run/vitalguard-rs.sock`。
 
 ### 2.2 普通二进制压缩包内容
 

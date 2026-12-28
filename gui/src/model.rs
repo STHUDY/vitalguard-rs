@@ -1,0 +1,180 @@
+#![allow(dead_code)]
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuntimeStatus {
+    pub updated_at_unix_ms: u64,
+    pub daemon: DaemonStatus,
+    pub system: SystemStatus,
+    pub survival: SurvivalStatus,
+    pub protected_cgroups: Vec<String>,
+    pub protection: Vec<ProtectionStatus>,
+    pub protected_limits: Vec<ProtectedLimitStatus>,
+    pub offenders: Vec<OffenderStatus>,
+    pub applied_limits: Vec<AppliedLimitStatus>,
+    #[serde(default)]
+    pub configured_processes: Vec<String>,
+    #[serde(default)]
+    pub managed_processes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub started_at_unix_ms: u64,
+    pub dry_run: bool,
+    pub interval_ms: u64,
+    pub socket: String,
+    #[serde(default)]
+    pub gui_config_path: String,
+    #[serde(default)]
+    pub config_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SystemStatus {
+    pub mem_total_kb: u64,
+    pub mem_available_kb: u64,
+    pub mem_free_kb: u64,
+    pub dirty_kb: u64,
+    pub writeback_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    pub io_psi_some_avg10: f64,
+    pub io_psi_full_avg10: f64,
+    pub cpu_psi_some_avg10: Option<f64>,
+    pub cpu_psi_full_avg10: Option<f64>,
+    pub memory_psi_some_avg10: Option<f64>,
+    pub memory_psi_full_avg10: Option<f64>,
+    #[serde(default)]
+    pub devices: Vec<DeviceStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceStatus {
+    pub id: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mountpoints: Vec<String>,
+    pub rotational: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SurvivalStatus {
+    pub state: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    pub active_since_unix_ms: Option<u64>,
+    pub rearm_remaining_secs: u64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IoLimitStatus {
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub read_iops: u64,
+    pub write_iops: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProtectionStatus {
+    pub cgroup: String,
+    pub cpu_weight: u32,
+    pub memory_low_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CpuMaxStatus {
+    pub quota_usec: u64,
+    pub period_usec: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProtectedLimitStatus {
+    pub cgroup: String,
+    pub cpu_max: Option<CpuMaxStatus>,
+    pub memory_high_bytes: Option<u64>,
+    pub memory_max_bytes: Option<u64>,
+    pub io: Option<IoLimitStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OffenderStatus {
+    pub cgroup: String,
+    pub cpu_quota_usec: u64,
+    pub cpu_period_usec: u64,
+    pub memory_high_bytes: u64,
+    pub memory_max_bytes: Option<u64>,
+    pub io: Option<IoLimitStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppliedLimitStatus {
+    pub cgroup: String,
+    pub file: String,
+    pub current: String,
+    pub original: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProcessInfoStatus {
+    pub pid: u32,
+    pub comm: String,
+    pub exe: Option<String>,
+    pub uid: u32,
+    pub cgroup: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryRecord {
+    Event {
+        ts: u64,
+        event: String,
+        state: String,
+        #[serde(default)]
+        reasons: Vec<String>,
+        #[serde(default)]
+        offenders: Vec<String>,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    Sample {
+        ts: u64,
+        state: String,
+        cpu_psi_some_avg10: Option<f64>,
+        memory_psi_some_avg10: Option<f64>,
+        io_psi_some_avg10: f64,
+        mem_available_kb: u64,
+        mem_total_kb: u64,
+        protected_cgroups: usize,
+        offenders: usize,
+        applied_limits: usize,
+    },
+}
+
+impl HistoryRecord {
+    pub fn ts(&self) -> u64 {
+        match self {
+            HistoryRecord::Event { ts, .. } | HistoryRecord::Sample { ts, .. } => *ts,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HistorySample {
+    pub ts: u64,
+    pub state: String,
+    pub cpu_psi_some_avg10: Option<f64>,
+    pub memory_psi_some_avg10: Option<f64>,
+    pub io_psi_some_avg10: f64,
+    pub mem_available_kb: u64,
+    pub mem_total_kb: u64,
+    pub protected_cgroups: usize,
+    pub offenders: usize,
+    pub applied_limits: usize,
+}

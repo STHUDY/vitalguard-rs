@@ -16,7 +16,7 @@ vitalguard-rs 会在后台观察电脑的忙碌程度：发现某个任务占用
 
 - **自动处理**：忙时自动限制，闲时自动恢复，不需要手动盯着。
 - **限制通知**：进入保活限制/解除限制时通过桌面通知提醒当前用户；由每个用户的 `~/.config/vitalguard-rs/setting.json` 决定是否通知（依赖 `notify-send`/libnotify，示例见 `config/setting.json.example`）。
-- **图形界面配置**：`vitalguard-rs-gui` 可通过 IPC 查看运行进程并选择保活进程；由 root daemon 校验后原子写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载，GUI 本身不直接写系统配置。
+- **图形界面配置**：`vitalguard-rs-gui` 可通过 IPC 查看运行进程并选择保活进程；由 root daemon 校验后原子写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载，GUI 本身不直接写系统配置。GUI 源码位于发布树 [`gui/`](gui/) 目录（同时由独立 orphan 分支 `vitalguard-rs-gui` 维护，版本与主程序统一）。
 - **保护名单自己定**：哪些程序需要保护，全部由你的配置文件决定，程序本身不预设。
 - **改动可还原**：所有调整都会先记录，退出或异常重启后自动恢复。
 - **先试后上**：提供“只看不做”的试运行模式，确认没问题再正式启用。
@@ -43,11 +43,11 @@ vitalguard-rs 会在后台观察电脑的忙碌程度：发现某个任务占用
 准备好安装包后，按系统选择对应命令（`*` 替换为实际文件名/版本）：
 
 ```bash
-# Arch Linux / Manjaro
-sudo pacman -U vitalguard-rs-*.pkg.tar.zst
+# Arch Linux / Manjaro（主程序 + 桌面 GUI）
+sudo pacman -U vitalguard-rs-*.pkg.tar.zst vitalguard-rs-gui-*.pkg.tar.zst
 
-# Debian / Ubuntu
-sudo apt install ./vitalguard-rs_*.deb
+# Debian / Ubuntu（主程序 + 桌面 GUI）
+sudo apt install ./vitalguard-rs_*.deb ./vitalguard-rs-gui_*.deb
 
 # Fedora / RHEL / Rocky / openSUSE
 sudo dnf install ./vitalguard-rs-*.rpm

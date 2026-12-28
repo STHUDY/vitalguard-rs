@@ -68,20 +68,61 @@ pub fn fetch_processes() -> Result<Vec<ProcessInfoStatus>, String> {
     serde_json::from_value(data).map_err(|e| format!("解析进程列表失败: {e}"))
 }
 
-/// Save protected processes and survival parameters through pkexec so the
-/// system configuration is written by the root daemon only after the user
+/// Save per-program keepalive levels ("关键保护" / "优先限制") through pkexec so
+/// the system configuration is written by the root daemon only after the user
 /// authenticates with an administrator password.
-pub fn save_protection_settings(
-    processes: Vec<String>,
-    survival: SurvivalSettingsStatus,
+pub fn save_process_levels(
+    critical_processes: Vec<String>,
+    throttle_processes: Vec<String>,
 ) -> Result<String, String> {
     let request = json!({
         "cmd": "set_protection_settings",
-        "processes": processes,
+        "processes": critical_processes,
+        "throttle_processes": throttle_processes,
+    });
+    let payload =
+        serde_json::to_string(&request).map_err(|e| format!("序列化进程等级失败: {e}"))?;
+    run_authenticated_helper(&payload)
+}
+
+/// Save only the global survival strategy / parameters through pkexec.
+pub fn save_survival(survival: SurvivalSettingsStatus) -> Result<String, String> {
+    let request = json!({
+        "cmd": "set_protection_settings",
         "survival": survival,
     });
     let payload =
-        serde_json::to_string(&request).map_err(|e| format!("序列化保护配置失败: {e}"))?;
+        serde_json::to_string(&request).map_err(|e| format!("序列化保活策略失败: {e}"))?;
+    run_authenticated_helper(&payload)
+}
+
+/// List all editable `.toml` configuration files known to the daemon.
+pub fn fetch_config_files() -> Result<Vec<String>, String> {
+    let data = ipc_call(json!({ "cmd": "list_config_files" }))?;
+    serde_json::from_value(data.get("files").cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("解析配置文件列表失败: {e}"))
+}
+
+/// Read one allowed configuration file via the daemon IPC.
+pub fn read_config_file(path: &str) -> Result<String, String> {
+    let data = ipc_call(json!({ "cmd": "read_config_file", "path": path }))?;
+    data.get("content")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "守护进程响应缺少 content 字段".to_string())
+}
+
+/// Write one configuration file atomically through the root daemon after
+/// pkexec authentication. The daemon validates the whole merged config and
+/// rolls back on failure.
+pub fn write_config_file(path: &str, content: &str) -> Result<String, String> {
+    let request = json!({
+        "cmd": "write_config_file",
+        "path": path,
+        "content": content,
+    });
+    let payload =
+        serde_json::to_string(&request).map_err(|e| format!("序列化配置内容失败: {e}"))?;
     run_authenticated_helper(&payload)
 }
 

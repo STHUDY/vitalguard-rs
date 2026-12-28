@@ -98,6 +98,8 @@ struct LoadedConfig {
     cfg: Config,
     /// 实际加载的配置文件列表（默认路径不存在时为空）。
     paths: Vec<PathBuf>,
+    /// 用户传入 / 默认的配置来源（文件或目录），供 daemon 热加载时重新展开。
+    inputs: Vec<PathBuf>,
     source: ConfigSource,
 }
 
@@ -179,6 +181,7 @@ fn load_config(cli_configs: &[PathBuf]) -> Result<LoadedConfig, ConfigError> {
         return Ok(LoadedConfig {
             cfg,
             paths: files,
+            inputs: cli_configs.to_vec(),
             source: ConfigSource::File,
         });
     }
@@ -189,6 +192,7 @@ fn load_config(cli_configs: &[PathBuf]) -> Result<LoadedConfig, ConfigError> {
         return Ok(LoadedConfig {
             cfg,
             paths: files,
+            inputs: vec![default_path],
             source: ConfigSource::File,
         });
     }
@@ -200,6 +204,7 @@ fn load_config(cli_configs: &[PathBuf]) -> Result<LoadedConfig, ConfigError> {
                 return Ok(LoadedConfig {
                     cfg,
                     paths: files,
+                    inputs: vec![default_dir],
                     source: ConfigSource::File,
                 });
             }
@@ -210,7 +215,8 @@ fn load_config(cli_configs: &[PathBuf]) -> Result<LoadedConfig, ConfigError> {
     }
     Ok(LoadedConfig {
         cfg: Config::default(),
-        paths: vec![default_path],
+        paths: vec![default_path.clone()],
+        inputs: vec![default_path],
         source: ConfigSource::DefaultsMissing,
     })
 }
@@ -648,6 +654,7 @@ fn cmd_daemon(
         once,
         foreground,
         config_files: loaded.paths.clone(),
+        config_inputs: loaded.inputs.clone(),
     };
     match run_daemon(&loaded.cfg, &opts) {
         Ok(()) => ExitCode::SUCCESS,

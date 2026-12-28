@@ -353,9 +353,10 @@ dirty_bytes = 268435456            # 256 MiB
 ## 3. IPC 协议
 
 - 传输：Unix domain stream socket `/run/vitalguard-rs.sock`；daemon 启动时创建，退出时删除（若已存在且无监听则先清理陈旧 socket；若已有存活 daemon 则拒绝覆盖）。
-- 当前已实现 GUI/IPC 查询与保护配置：`{"cmd":"status"}`、`{"cmd":"history","limit":5000}`、`{"cmd":"processes"}`、`{"cmd":"ping"}`，以及仅 root 可调用的 `{"cmd":"set_protected_processes","processes":["my-app",...]}` 和 `{"cmd":"set_protection_settings","processes":[...],"survival":{...}}`（`survival` 可覆盖 `[survival]` 参数，如阈值、迟滞、限制强度、I/O 上限等）；响应为 `{"ok":true,"protocol_version":1,"data":...}` 或 `{"ok":false,"protocol_version":1,"error":"..."}`。
-- `processes` 返回当前运行进程列表（pid/comm/exe/uid/cgroup/分类）。
-- 保护配置写入命令只允许 root 调用（通过 `SO_PEERCRED` 校验 UID == 0）。`vitalguard-rs-gui` 点击保存时通过 `pkexec` 弹出管理员认证，再以 root 身份调用守护进程 IPC；daemon 校验并原子写入 `general.gui_config_path`（默认 `/etc/vitalguard-rs/50-gui.toml` 的 `[protection]` 与 `[survival]` 覆盖项），然后热加载合并配置。GUI 不直接写 `/etc`，普通用户无法绕过密码直接调用控制命令。
+- 当前已实现 GUI/IPC 查询与配置：`{"cmd":"status"}`、`{"cmd":"history","limit":5000}`、`{"cmd":"processes"}`、`{"cmd":"ping"}`、`{"cmd":"list_config_files"}`、`{"cmd":"read_config_file","path":"..."}`；控制写入仅 root 可调用：`{"cmd":"set_protection_settings", ...}`（`processes`、`throttle_processes`、`survival` 三个字段均可选，仅更新提供的部分；`processes` 写入 `[protection].critical_processes`，`throttle_processes` 写入 `[[priority.rules]] class = "bulk"`，`survival` 覆盖 `[survival]` 参数）、旧命令 `{"cmd":"set_protected_processes","processes":[...]}`，以及任意配置文件写入 `{"cmd":"write_config_file","path":"...","content":"..."}`；响应为 `{"ok":true,"protocol_version":1,"data":...}` 或 `{"ok":false,"protocol_version":1,"error":"..."}`。
+- `processes` 返回当前运行进程列表（pid/comm/exe/uid/cgroup/分类/优先级类）。
+- 保护配置与文件写入命令只允许 root 调用（通过 `SO_PEERCRED` 校验 UID == 0）。`vitalguard-rs-gui` 点击保存时通过 `pkexec` 弹出管理员认证，再以 root 身份调用守护进程 IPC；daemon 校验并原子写入 `general.gui_config_path`（默认 `/etc/vitalguard-rs/50-gui.toml` 的 `[protection]`、`[priority.rules]` 与 `[survival]` 覆盖项），然后热加载合并配置。GUI 不直接写 `/etc`，普通用户无法绕过密码直接调用控制命令。
+- `list_config_files` / `read_config_file` 只允许配置目录（`-c` 输入所在目录与 GUI 配置目录）下的直接 `.toml` 子文件，拒绝相对路径、目录穿越、符号链接与非 `.toml` 文件，读取上限 256 KiB。`write_config_file` 经 root 认证后原子写入，随后校验合并后的完整配置；若 TOML 语法或参数校验失败，自动回滚到修改前内容并返回错误。`vitalguard-rs-gui` 的“配置文件”页即通过这些 IPC 实现任意配置文件的查看、新建与修改，且保留已有注释以外的内容由用户自行控制。
 - 下文的控制命令（`protect`/`limit`/`pause`/`reload` 等）仍属规划中，启用时会使用受限权限（`0600`/`0660` + 权限组）并与只读查询隔离。
 - 编码：**JSON Lines**，客户端每行一个请求对象，服务端每行一个响应对象，UTF-8。
 - 并发：每连接一个线程，请求串行处理；慢客户端不影响主循环。

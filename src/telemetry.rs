@@ -33,6 +33,9 @@ pub struct RuntimeStatus {
     pub configured_processes: Vec<String>,
     /// Protected patterns managed by the GUI config file.
     pub managed_processes: Vec<String>,
+    /// "优先限制" patterns managed by the GUI config file (priority rule class bulk).
+    #[serde(default)]
+    pub managed_throttle_processes: Vec<String>,
     /// Effective survival/protection parameters shown and edited by the GUI.
     #[serde(default)]
     pub survival_settings: SurvivalSettingsStatus,
@@ -60,6 +63,23 @@ pub struct SurvivalSettingsStatus {
     pub offender_io_read_iops: u64,
     pub offender_io_write_iops: u64,
     pub enable_memory_max: bool,
+    /// Only-memory-triggered offenders must hold at least this fraction of MemTotal.
+    #[serde(default = "default_memory_trigger_ratio")]
+    pub memory_trigger_ratio: f64,
+    #[serde(default = "default_true")]
+    pub enable_aggregate_budget: bool,
+    #[serde(default = "default_aggregate_swap_cap_ratio")]
+    pub aggregate_swap_cap_ratio: f64,
+}
+
+fn default_memory_trigger_ratio() -> f64 {
+    0.05
+}
+fn default_true() -> bool {
+    true
+}
+fn default_aggregate_swap_cap_ratio() -> f64 {
+    0.15
 }
 
 impl Default for SurvivalSettingsStatus {
@@ -83,6 +103,9 @@ impl Default for SurvivalSettingsStatus {
             offender_io_read_iops: 2000,
             offender_io_write_iops: 1000,
             enable_memory_max: false,
+            memory_trigger_ratio: 0.05,
+            enable_aggregate_budget: true,
+            aggregate_swap_cap_ratio: 0.15,
         }
     }
 }
@@ -181,6 +204,9 @@ pub struct ProcessInfoStatus {
     pub uid: u32,
     pub cgroup: String,
     pub kind: String,
+    /// Priority class assigned by the classifier (critical/interactive/normal/bulk...).
+    #[serde(default)]
+    pub priority_class: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

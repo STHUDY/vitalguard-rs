@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::collector::SystemProbe;
-use crate::gui_config::GuiSurvivalConfig;
+use crate::gui_config::{self, GuiSurvivalConfig};
 use crate::telemetry::{HistoryRecord, ProcessInfoStatus, RuntimeStatus, STATUS_SCHEMA_VERSION};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -44,9 +44,21 @@ const MAX_REQUEST_LINE_BYTES: u64 = 256 * 1024;
 const MAX_IPC_CONNECTIONS: usize = 32;
 
 /// Pending GUI configuration change processed by the daemon main loop.
+#[allow(clippy::large_enum_variant)]
+pub enum ControlRequestKind {
+    Protection {
+        processes: Option<Vec<String>>,
+        throttle_processes: Option<Vec<String>>,
+        survival: Option<GuiSurvivalConfig>,
+    },
+    WriteConfigFile {
+        path: String,
+        content: String,
+    },
+}
+
 pub struct ControlRequest {
-    pub processes: Vec<String>,
-    pub survival: Option<GuiSurvivalConfig>,
+    pub kind: ControlRequestKind,
     pub reply: SyncSender<Result<String, String>>,
 }
 
@@ -63,12 +75,36 @@ struct IpcData {
     history_json: Option<(usize, Arc<str>)>,
     processes: Vec<ProcessInfoStatus>,
     processes_json: Option<Arc<str>>,
+    config_roots: Vec<PathBuf>,
     control: VecDeque<ControlRequest>,
 }
 
 impl IpcState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_config_roots(&self, roots: Vec<PathBuf>) {
+        if let Ok(mut data) = self.inner.lock() {
+            data.config_roots = roots;
+        }
+    }
+
+    fn config_roots(&self) -> Vec<PathBuf> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|data| data.config_roots.clone())
+            .unwrap_or_default()
+    }
+
+    fn list_config_files(&self) -> Vec<String> {
+        gui_config::list_config_files(&self.config_roots())
+    }
+
+    fn read_config_file(&self, path: &str) -> Result<String, String> {
+        let roots = self.config_roots();
+        gui_config::read_config_file(&roots, path)
     }
 
     pub fn update_status(&self, status: RuntimeStatus) {
@@ -204,15 +240,33 @@ impl IpcState {
 
     /// Queue a GUI config change and wait for the daemon main loop to apply it.
     pub fn submit_set_protected_processes(&self, processes: Vec<String>) -> Result<String, String> {
-        self.submit_set_protection_settings(processes, None)
+        self.submit_set_protection_settings(Some(processes), None, None)
     }
 
-    /// Queue protected-process and optional survival-parameter updates.
+    /// Queue protected-process, optional throttle-level, and optional
+    /// survival-parameter updates.
     pub fn submit_set_protection_settings(
         &self,
-        processes: Vec<String>,
+        processes: Option<Vec<String>>,
+        throttle_processes: Option<Vec<String>>,
         survival: Option<GuiSurvivalConfig>,
     ) -> Result<String, String> {
+        self.submit_control(ControlRequestKind::Protection {
+            processes,
+            throttle_processes,
+            survival,
+        })
+    }
+
+    pub fn submit_write_config_file(
+        &self,
+        path: String,
+        content: String,
+    ) -> Result<String, String> {
+        self.submit_control(ControlRequestKind::WriteConfigFile { path, content })
+    }
+
+    fn submit_control(&self, kind: ControlRequestKind) -> Result<String, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut data = self
@@ -222,11 +276,7 @@ impl IpcState {
             if data.control.len() >= 16 {
                 return Err("too many pending configuration requests".to_string());
             }
-            data.control.push_back(ControlRequest {
-                processes,
-                survival,
-                reply: tx,
-            });
+            data.control.push_back(ControlRequest { kind, reply: tx });
         }
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(result) => result,
@@ -262,9 +312,20 @@ enum IpcRequest {
         processes: Vec<String>,
     },
     SetProtectionSettings {
-        processes: Vec<String>,
+        #[serde(default)]
+        processes: Option<Vec<String>>,
+        #[serde(default)]
+        throttle_processes: Option<Vec<String>>,
         #[serde(default)]
         survival: Option<GuiSurvivalConfig>,
+    },
+    ListConfigFiles,
+    ReadConfigFile {
+        path: String,
+    },
+    WriteConfigFile {
+        path: String,
+        content: String,
     },
     Ping,
 }
@@ -382,6 +443,7 @@ fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcRespons
         }
         IpcRequest::SetProtectionSettings {
             processes,
+            throttle_processes,
             survival,
         } => {
             if !control_allowed_uid(peer) {
@@ -389,7 +451,26 @@ fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcRespons
                     "permission denied: configuration changes require root authentication (pkexec)",
                 );
             }
-            match state.submit_set_protection_settings(processes, survival) {
+            match state.submit_set_protection_settings(processes, throttle_processes, survival) {
+                Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
+                Err(e) => IpcResponse::error(e),
+            }
+        }
+        IpcRequest::ListConfigFiles => {
+            let files = state.list_config_files();
+            IpcResponse::ok_value(&json!({ "files": files }))
+        }
+        IpcRequest::ReadConfigFile { path } => match state.read_config_file(&path) {
+            Ok(content) => IpcResponse::ok_value(&json!({ "path": path, "content": content })),
+            Err(e) => IpcResponse::error(e),
+        },
+        IpcRequest::WriteConfigFile { path, content } => {
+            if !control_allowed_uid(peer) {
+                return IpcResponse::error(
+                    "permission denied: configuration changes require root authentication (pkexec)",
+                );
+            }
+            match state.submit_write_config_file(path, content) {
                 Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
                 Err(e) => IpcResponse::error(e),
             }
@@ -599,6 +680,7 @@ mod tests {
             applied_limits: vec![],
             configured_processes: vec!["sshd".to_string()],
             managed_processes: vec!["sshd".to_string()],
+            managed_throttle_processes: vec![],
             survival_settings: crate::telemetry::SurvivalSettingsStatus::default(),
         }
     }
@@ -616,6 +698,61 @@ mod tests {
         let mut response = String::new();
         reader.read_line(&mut response).unwrap();
         serde_json::from_str(response.trim()).expect("parse response")
+    }
+
+    #[test]
+    fn config_file_queries_are_restricted_and_writes_require_root() {
+        let id = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vitalguard-rs-ipc-config-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("10-test.toml");
+        fs::write(&file, "[monitor]\ninterval_ms = 1000\n").unwrap();
+        let state = IpcState::new();
+        state.set_config_roots(vec![fs::canonicalize(&dir).unwrap()]);
+        let list = handle_request(&state, r#"{"cmd":"list_config_files"}"#, Some(1000));
+        let list_value: Value = serde_json::from_str(&list.encode()).unwrap();
+        assert_eq!(list_value["ok"], true);
+        assert_eq!(
+            list_value["data"]["files"][0],
+            file.display().to_string().as_str()
+        );
+        let read = handle_request(
+            &state,
+            &json!({"cmd": "read_config_file", "path": file.display().to_string()}).to_string(),
+            Some(1000),
+        );
+        let read_value: Value = serde_json::from_str(&read.encode()).unwrap();
+        assert_eq!(read_value["ok"], true);
+        assert!(
+            read_value["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("interval_ms")
+        );
+        // Unprivileged peer cannot write.
+        let write = handle_request(
+            &state,
+            &json!({
+                "cmd": "write_config_file",
+                "path": file.display().to_string(),
+                "content": "[monitor]\ninterval_ms = 500\n"
+            })
+            .to_string(),
+            Some(1000),
+        );
+        let write_value: Value = serde_json::from_str(&write.encode()).unwrap();
+        assert_eq!(write_value["ok"], false);
+        assert!(
+            write_value["error"]
+                .as_str()
+                .unwrap()
+                .contains("permission denied")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -752,7 +889,12 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let request = request.expect("control request queued");
-        assert_eq!(request.processes, vec!["my-app"]);
+        match request.kind {
+            ControlRequestKind::Protection { processes, .. } => {
+                assert_eq!(processes, Some(vec!["my-app".to_string()]));
+            }
+            _ => panic!("expected protection request"),
+        }
         request.reply.send(Ok("saved".to_string())).unwrap();
         assert_eq!(handle.join().unwrap(), Ok("saved".to_string()));
     }

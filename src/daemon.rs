@@ -19,7 +19,7 @@ use crate::guard::survival::{
     SurvivalPolicy, SurvivalState, SurvivalStep, online_cores, pressure_detected,
 };
 use crate::gui_config;
-use crate::ipc::{IpcServer, IpcState};
+use crate::ipc::{ControlRequestKind, IpcServer, IpcState};
 use crate::notify::{notify_engage, notify_release};
 use crate::telemetry::{
     AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HISTORY_SAMPLE_INTERVAL,
@@ -42,6 +42,8 @@ pub struct DaemonOptions {
     pub once: bool,
     pub foreground: bool,
     pub config_files: Vec<PathBuf>,
+    /// Original `-c` inputs (files or directories) used when reloading config.
+    pub config_inputs: Vec<PathBuf>,
 }
 
 /// Daemon loop.
@@ -90,21 +92,29 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     }
 
     let gui_config_path = cfg.general.gui_config_path.clone();
-    let mut config_files = opts.config_files.clone();
-    if gui_config_path.exists() && !config_files.iter().any(|p| p == &gui_config_path) {
-        let mut files = config_files.clone();
-        files.push(gui_config_path.clone());
-        match Config::load_files(&files) {
+    let mut config_inputs = if opts.config_inputs.is_empty() {
+        opts.config_files.clone()
+    } else {
+        opts.config_inputs.clone()
+    };
+    if gui_config_path.exists() && !config_input_covers(&config_inputs, &gui_config_path) {
+        let mut inputs = config_inputs.clone();
+        inputs.push(gui_config_path.clone());
+        match Config::load_files(&inputs) {
             Ok(loaded) => {
                 cfg = loaded;
-                config_files = files;
+                config_inputs = inputs;
             }
             Err(e) => {
                 warn!(error = %e, path = %gui_config_path.display(), "failed to load existing GUI config file")
             }
         }
     }
+    let mut config_files =
+        Config::expand_paths(&config_inputs).unwrap_or_else(|_| opts.config_files.clone());
     let mut managed_processes = gui_config::load_managed_processes(&gui_config_path);
+    let mut managed_throttle_processes =
+        gui_config::load_managed_throttle_processes(&gui_config_path);
 
     let interval = cfg.tick_interval();
     let mut collector = Collector::new(interval, cfg.monitor.devices.clone());
@@ -130,6 +140,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
 
     let started_at_unix_ms = now_unix_ms();
     let ipc_state = IpcState::new();
+    ipc_state.set_config_roots(gui_config::config_roots(&config_inputs, &gui_config_path));
     let mut ipc_server = if opts.dry_run {
         None
     } else {
@@ -177,34 +188,17 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     'outer: loop {
         let tick_start = Instant::now();
         for request in ipc_state.take_control_requests() {
-            let has_survival = request.survival.is_some();
-            let reply = match apply_control_request(
+            let reply = apply_control_request(
                 &mut cfg,
                 &mut classifier,
-                &mut config_files,
+                &mut config_inputs,
                 &gui_config_path,
-                &request.processes,
-                request.survival.as_ref(),
-            ) {
-                Ok(normalized) => {
-                    let count = normalized.len();
-                    managed_processes = normalized;
-                    if has_survival {
-                        Ok(format!(
-                            "已保存并热加载：{} 条保护进程规则与保护等级/参数已写入 {}（下一 tick 生效）",
-                            count,
-                            gui_config_path.display()
-                        ))
-                    } else {
-                        Ok(format!(
-                            "已保存并热加载：{} 条 GUI 保护进程规则已写入 {}（下一 tick 生效）",
-                            count,
-                            gui_config_path.display()
-                        ))
-                    }
-                }
-                Err(e) => Err(e),
-            };
+                &mut managed_processes,
+                &mut managed_throttle_processes,
+                request.kind,
+            );
+            config_files = Config::expand_paths(&config_inputs).unwrap_or_default();
+            ipc_state.set_config_roots(gui_config::config_roots(&config_inputs, &gui_config_path));
             let _ = request.reply.send(reply);
         }
 
@@ -311,12 +305,19 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                     );
 
                     if cfg.survival.enabled {
-                        let step = survival_policy.step_with_protected(
+                        let bulk_cgroups: Vec<crate::core::model::CgroupPath> = classification
+                            .cgroups
+                            .iter()
+                            .filter(|c| c.effective_class == "bulk" && !c.protected)
+                            .map(|c| c.cgroup.clone())
+                            .collect();
+                        let step = survival_policy.step_with_context(
                             &snapshot,
                             &cfg.survival,
                             tick_start,
                             cores,
                             &classification.protected_cgroups,
+                            &bulk_cgroups,
                         );
                         pressure_after = !step.reasons.is_empty();
                         handle_survival_step(
@@ -393,6 +394,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                                 &cfg.general.socket,
                                 &config_files,
                                 &managed_processes,
+                                &managed_throttle_processes,
                             );
                             let sample_due = last_history_sample
                                 .map(|last| {
@@ -528,6 +530,7 @@ fn build_runtime_status(
     socket_path: &Path,
     config_files: &[PathBuf],
     managed_processes: &[String],
+    managed_throttle_processes: &[String],
 ) -> RuntimeStatus {
     let mem = snapshot.memory;
     let system = SystemStatus {
@@ -631,6 +634,7 @@ fn build_runtime_status(
         applied_limits,
         configured_processes: cfg.protection.critical_processes.clone(),
         managed_processes: managed_processes.to_vec(),
+        managed_throttle_processes: managed_throttle_processes.to_vec(),
         survival_settings: SurvivalSettingsStatus {
             sample_ms: cfg.survival.sample_ms,
             mem_available_min_ratio: cfg.survival.mem_available_min_ratio,
@@ -650,6 +654,9 @@ fn build_runtime_status(
             offender_io_read_iops: cfg.survival.offender_io_read_iops,
             offender_io_write_iops: cfg.survival.offender_io_write_iops,
             enable_memory_max: cfg.survival.enable_memory_max,
+            memory_trigger_ratio: cfg.survival.memory_trigger_ratio,
+            enable_aggregate_budget: cfg.survival.enable_aggregate_budget,
+            aggregate_swap_cap_ratio: cfg.survival.aggregate_swap_cap_ratio,
         },
     }
 }
@@ -657,37 +664,135 @@ fn build_runtime_status(
 fn apply_control_request(
     cfg: &mut Config,
     classifier: &mut Classifier,
-    config_files: &mut Vec<PathBuf>,
+    config_inputs: &mut Vec<PathBuf>,
     gui_path: &Path,
-    processes: &[String],
-    survival: Option<&gui_config::GuiSurvivalConfig>,
-) -> Result<Vec<String>, String> {
-    let previous = fs::read_to_string(gui_path).ok();
-    let normalized = gui_config::save_protection_settings(gui_path, processes, survival)?;
-    let mut files = config_files.clone();
-    if !files.iter().any(|p| p == gui_path) {
-        files.push(gui_path.to_path_buf());
-    }
-    match Config::load_files(&files) {
-        Ok(new_cfg) => {
-            *cfg = new_cfg;
-            *classifier = Classifier::from_config(cfg);
-            *config_files = files;
-            Ok(normalized)
-        }
-        Err(e) => {
-            // Best-effort rollback so a failed reload does not leave a bad file.
-            if let Some(previous) = previous {
-                let _ = fs::write(gui_path, previous);
-            } else {
-                let _ = fs::remove_file(gui_path);
+    managed_processes: &mut Vec<String>,
+    managed_throttle_processes: &mut Vec<String>,
+    kind: ControlRequestKind,
+) -> Result<String, String> {
+    match kind {
+        ControlRequestKind::Protection {
+            processes,
+            throttle_processes,
+            survival,
+        } => {
+            let has_processes = processes.is_some();
+            let has_survival = survival.is_some();
+            let has_throttle = throttle_processes.is_some();
+            let previous = fs::read_to_string(gui_path).ok();
+            let normalized = gui_config::save_protection_settings(
+                gui_path,
+                processes.as_deref(),
+                throttle_processes.as_deref(),
+                survival.as_ref(),
+            )?;
+            let mut files = config_inputs.clone();
+            if !config_input_covers(&files, gui_path) {
+                files.push(gui_path.to_path_buf());
             }
-            Err(format!(
-                "failed to reload config after writing {}: {e}",
-                gui_path.display()
+            if let Err(e) = reload_config_files(cfg, classifier, &files) {
+                // Best-effort rollback so a failed reload does not leave a bad file.
+                if let Some(previous) = previous {
+                    let _ = fs::write(gui_path, previous);
+                } else {
+                    let _ = fs::remove_file(gui_path);
+                }
+                return Err(format!(
+                    "failed to reload config after writing {}: {e}",
+                    gui_path.display()
+                ));
+            }
+            *config_inputs = files;
+            if let Some(normalized) = normalized {
+                *managed_processes = normalized;
+            }
+            if has_throttle {
+                *managed_throttle_processes = gui_config::load_managed_throttle_processes(gui_path);
+            }
+            let count = managed_processes.len();
+            if has_survival && !has_processes && !has_throttle {
+                Ok(format!(
+                    "已保存并热加载：保活策略/参数已写入 {}（下一 tick 生效）",
+                    gui_path.display()
+                ))
+            } else if has_survival {
+                Ok(format!(
+                    "已保存并热加载：{} 条保护进程规则与保活策略/参数已写入 {}（下一 tick 生效）",
+                    count,
+                    gui_path.display()
+                ))
+            } else if has_processes || has_throttle {
+                Ok(format!(
+                    "已保存并热加载：{} 条关键保护规则、{} 条优先限制规则已写入 {}（下一 tick 生效）",
+                    count,
+                    managed_throttle_processes.len(),
+                    gui_path.display()
+                ))
+            } else {
+                Ok(format!(
+                    "已保存并热加载：{} 条 GUI 保护进程规则已写入 {}（下一 tick 生效）",
+                    count,
+                    gui_path.display()
+                ))
+            }
+        }
+        ControlRequestKind::WriteConfigFile { path, content } => {
+            let roots = gui_config::config_roots(config_inputs, gui_path);
+            let target = gui_config::validate_config_file_path(&roots, &path)?;
+            let previous = fs::read_to_string(&target).ok();
+            gui_config::write_config_file_atomic(&target, &content)?;
+            let mut files = config_inputs.clone();
+            if target == gui_path && !config_input_covers(&files, &target) {
+                // The dedicated GUI config file may not have existed at startup.
+                files.push(target.clone());
+            }
+            let reload = match reload_config_files(cfg, classifier, &files) {
+                Ok(()) => {
+                    *config_inputs = files;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = reload {
+                match previous {
+                    Some(previous) => {
+                        let _ = gui_config::write_config_file_atomic(&target, &previous);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+                return Err(format!("配置校验失败，已回滚 {}: {e}", target.display()));
+            }
+            if target == gui_path {
+                *managed_processes = gui_config::load_managed_processes(gui_path);
+                *managed_throttle_processes = gui_config::load_managed_throttle_processes(gui_path);
+            }
+            Ok(format!(
+                "已保存并热加载 {}（下一 tick 生效）",
+                target.display()
             ))
         }
     }
+}
+
+/// True when `inputs` already covers `path` either directly or as a directory
+/// entry (so pushing the file separately would double-load it).
+fn config_input_covers(inputs: &[PathBuf], path: &Path) -> bool {
+    inputs
+        .iter()
+        .any(|input| input == path || (input.is_dir() && path.parent() == Some(input.as_path())))
+}
+
+fn reload_config_files(
+    cfg: &mut Config,
+    classifier: &mut Classifier,
+    files: &[PathBuf],
+) -> Result<(), String> {
+    let new_cfg = Config::load_files(files).map_err(|e| e.to_string())?;
+    *cfg = new_cfg;
+    *classifier = Classifier::from_config(cfg);
+    Ok(())
 }
 
 fn build_process_infos(
@@ -698,10 +803,10 @@ fn build_process_infos(
         .processes
         .iter()
         .map(|proc| {
-            let kind = classification
+            let (kind, priority_class) = classification
                 .process(&proc.key)
-                .map(|c| process_kind_name(c.kind))
-                .unwrap_or("skip");
+                .map(|c| (process_kind_name(c.kind), c.priority_class.clone()))
+                .unwrap_or(("skip", String::new()));
             ProcessInfoStatus {
                 pid: proc.key.pid,
                 comm: proc.comm.clone(),
@@ -709,6 +814,7 @@ fn build_process_infos(
                 uid: proc.uid,
                 cgroup: proc.cgroup.as_str().to_string(),
                 kind: kind.to_string(),
+                priority_class,
             }
         })
         .collect()

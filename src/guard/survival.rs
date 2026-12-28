@@ -268,6 +268,21 @@ impl SurvivalPolicy {
         cores: usize,
         extra_protected: &[CgroupPath],
     ) -> SurvivalStep {
+        self.step_with_context(snapshot, cfg, now, cores, extra_protected, &[])
+    }
+
+    /// Like [`step_with_protected`], but accepts `preferred_offenders`
+    /// (classifier `bulk` cgroups) which are capped ahead of other candidates
+    /// under pressure, implementing the per-program "优先限制" level.
+    pub fn step_with_context(
+        &mut self,
+        snapshot: &Snapshot,
+        cfg: &SurvivalConfig,
+        now: Instant,
+        cores: usize,
+        extra_protected: &[CgroupPath],
+        preferred_offenders: &[CgroupPath],
+    ) -> SurvivalStep {
         match self.state {
             SurvivalState::Idle => {
                 let rearm = self
@@ -291,6 +306,7 @@ impl SurvivalPolicy {
                             cores,
                             memory_pressure,
                             extra_protected,
+                            preferred_offenders,
                         );
                         if offenders.is_empty() {
                             // Pressure exists but nothing safe to cap (e.g. baseline
@@ -358,8 +374,14 @@ impl SurvivalPolicy {
                         memory_pressure,
                         extra_protected,
                     );
-                    let new_offenders =
-                        select_offenders(snapshot, cfg, cores, memory_pressure, extra_protected);
+                    let new_offenders = select_offenders(
+                        snapshot,
+                        cfg,
+                        cores,
+                        memory_pressure,
+                        extra_protected,
+                        preferred_offenders,
+                    );
                     let changed =
                         sorted_cgroup_names(&self.offenders) != sorted_cgroup_names(&new_offenders);
                     let old_present = self
@@ -963,6 +985,7 @@ fn select_offenders(
     cores: usize,
     memory_triggered: bool,
     extra_protected: &[CgroupPath],
+    preferred_offenders: &[CgroupPath],
 ) -> Vec<OffenderSpec> {
     let protected = protected_prefixes(cfg, extra_protected);
     let excluded: Vec<CgroupPath> = cfg
@@ -979,7 +1002,7 @@ fn select_offenders(
         .offender_min_memory_bytes
         .max((total_mem as f64 * cfg.memory_trigger_ratio) as u64);
 
-    let mut candidates: Vec<(f64, u64, &crate::core::model::CgroupSample)> = Vec::new();
+    let mut candidates: Vec<(f64, u64, bool, &crate::core::model::CgroupSample)> = Vec::new();
     for cg in &snapshot.cgroups {
         let path = &cg.path;
         if path.as_str() == "/" {
@@ -1004,7 +1027,10 @@ fn select_offenders(
             continue;
         }
         let score = cpu / 100.0 + io_bps / (50.0 * MIB) + mem_bytes / (256.0 * MIB);
-        candidates.push((score, cg.memory_current.unwrap_or(0), cg));
+        let preferred = preferred_offenders
+            .iter()
+            .any(|prefix| path.is_same_or_descendant_of(prefix));
+        candidates.push((score, cg.memory_current.unwrap_or(0), preferred, cg));
     }
 
     candidates.sort_by(|a, b| {
@@ -1012,12 +1038,16 @@ fn select_offenders(
         // memory-heavy but low-CPU/IO cgroups (e.g. browser/Steam services)
         // are not crowded out by the Top-K cutoff. CPU pressure keeps the
         // combined CPU/IO/memory score as primary key.
-        let primary = if memory_triggered {
-            b.1.cmp(&a.1)
-        } else {
-            b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
-        };
-        primary
+        // Cgroups explicitly marked as "优先限制" (bulk) are capped first
+        // whenever they qualify as a candidate.
+        b.2.cmp(&a.2)
+            .then_with(|| {
+                if memory_triggered {
+                    b.1.cmp(&a.1)
+                } else {
+                    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+                }
+            })
             .then_with(|| {
                 if memory_triggered {
                     b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
@@ -1025,7 +1055,7 @@ fn select_offenders(
                     b.1.cmp(&a.1)
                 }
             })
-            .then_with(|| a.2.path.cmp(&b.2.path))
+            .then_with(|| a.3.path.cmp(&b.3.path))
     });
     candidates.truncate(cfg.max_offenders.max(1));
     let count = candidates.len();
@@ -1051,7 +1081,7 @@ fn select_offenders(
         .unwrap_or(0);
     let current_mems: Vec<u64> = candidates
         .iter()
-        .map(|(_, _, cg)| cg.memory_current.unwrap_or(0))
+        .map(|(_, _, _, cg)| cg.memory_current.unwrap_or(0))
         .collect();
     let sum_current: u64 = current_mems.iter().copied().fold(0u64, u64::saturating_add);
     let floor_total = cfg.offender_memory_min_bytes.saturating_mul(count as u64);
@@ -1088,7 +1118,7 @@ fn select_offenders(
     candidates
         .into_iter()
         .zip(per_offender_caps)
-        .map(|((_, _, cg), memory_high)| {
+        .map(|((_, _, _, cg), memory_high)| {
             let memory_max = if cfg.enable_memory_max {
                 Some((memory_high as f64 * cfg.memory_max_ratio) as u64)
             } else {
@@ -2861,6 +2891,32 @@ mod tests {
         // After the hold window the heavier target replaces it.
         let step = policy.step(&both, &cfg, t0 + Duration::from_secs(8), 2);
         assert_eq!(step.offenders[0].cgroup.as_str(), "/system.slice/b.service");
+    }
+
+    #[test]
+    fn preferred_bulk_cgroup_is_selected_before_larger_normal_one() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.max_offenders = 1;
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let bulk = CgroupPath::new("/system.slice/bulk.service");
+        let snap = snapshot(
+            mem(700, 40),
+            vec![
+                cg("/system.slice/bulk.service", 150.0, 10 << 20, 128 << 20),
+                cg("/system.slice/normal.service", 400.0, 100 << 20, 300 << 20),
+            ],
+            0.0,
+        );
+        policy.step_with_context(&snap, &cfg, t0, 2, &[], std::slice::from_ref(&bulk));
+        let step =
+            policy.step_with_context(&snap, &cfg, t0 + Duration::from_secs(1), 2, &[], &[bulk]);
+        assert_eq!(step.offenders.len(), 1);
+        assert_eq!(
+            step.offenders[0].cgroup.as_str(),
+            "/system.slice/bulk.service",
+            "bulk (优先限制) cgroups should be capped first among eligible candidates"
+        );
     }
 
     #[test]

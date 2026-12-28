@@ -61,16 +61,6 @@ impl Tab {
         }
     }
 
-    fn hint(self) -> &'static str {
-        match self {
-            Tab::Overview => "保活状态与系统压力",
-            Tab::Limits => "已施加的 cgroup 限制",
-            Tab::Processes => "选择要保护的进程",
-            Tab::History => "事件时间线与趋势",
-            Tab::Settings => "配置用户 setting.json",
-        }
-    }
-
     fn title(self) -> &'static str {
         match self {
             Tab::Overview => "运行总览",
@@ -506,43 +496,6 @@ impl App {
     }
 
     fn view(&self) -> El<'_> {
-        let sidebar = container(
-            column![
-                row![
-                    container(text("◆").size(20).color(Color::from_rgb(0.06, 0.08, 0.08)))
-                        .padding([6, 9])
-                        .style(mark_style),
-                    column![
-                        text("vitalguard-rs").size(18).color(C_TEXT),
-                        text("Desktop GUI").size(11).color(C_MUTED_2),
-                    ]
-                    .spacing(2),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                space::vertical().height(22),
-                self.nav_button(Tab::Overview),
-                self.nav_button(Tab::Limits),
-                self.nav_button(Tab::Processes),
-                self.nav_button(Tab::History),
-                self.nav_button(Tab::Settings),
-                space::vertical().height(Fill),
-                row![
-                    text("vitalguard-rs-gui").size(10).color(C_MUTED_2),
-                    space::horizontal().width(Fill),
-                    text("v0.1.2").size(10).color(C_MUTED_2),
-                ]
-                .width(Fill)
-                .padding([4, 4]),
-            ]
-            .spacing(6)
-            .height(Fill),
-        )
-        .width(230)
-        .height(Fill)
-        .padding(16)
-        .style(sidebar_style);
-
         let content: El<'_> = match self.tab {
             Tab::Overview => self.view_overview(),
             Tab::Limits => self.view_limits(),
@@ -551,51 +504,65 @@ impl App {
             Tab::Settings => self.view_settings(),
         };
 
-        let main = column![
-            self.view_topbar(),
-            container(scrollable(container(content).padding([4, 20]).width(Fill)))
+        let page_header = row![
+            column![
+                text(self.tab.title()).size(22).color(C_TEXT),
+                text(self.tab.subtitle()).size(12.5).color(C_MUTED),
+            ]
+            .spacing(3),
+            space::horizontal().width(Fill),
+            button(text("刷新").size(12).color(C_TEXT))
+                .padding([7, 12])
+                .style(secondary_button)
+                .on_press(Message::Refresh),
+        ]
+        .align_y(Alignment::Center)
+        .width(Fill);
+
+        container(
+            column![
+                self.view_topbar(),
+                container(scrollable(
+                    container(column![page_header, content].spacing(14).width(Fill))
+                        .padding([16, 24])
+                        .width(Fill),
+                ),)
                 .height(Fill)
                 .width(Fill)
                 .style(main_content_style),
-            self.view_statusbar(),
-        ]
-        .width(Fill)
-        .height(Fill);
-
-        container(row![sidebar, main].height(Fill).width(Fill))
+                self.view_statusbar(),
+            ]
             .width(Fill)
-            .height(Fill)
-            .style(root_style)
-            .into()
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .style(root_style)
+        .into()
     }
 
     fn nav_button(&self, tab: Tab) -> El<'_> {
         let active = self.tab == tab;
         button(
-            column![
-                text(tab.label())
-                    .size(14)
-                    .color(if active { C_TEXT } else { C_MUTED }),
-                text(tab.hint()).size(10.5).color(C_MUTED_2),
-            ]
-            .spacing(2),
+            text(tab.label())
+                .size(13)
+                .color(if active { C_TEXT } else { C_MUTED }),
         )
-        .width(Fill)
-        .padding([10, 12])
+        .padding([8, 14])
         .style(move |theme, status| nav_button_style(theme, status, active))
         .on_press(Message::Tab(tab))
         .into()
     }
 
     fn view_topbar(&self) -> El<'_> {
-        let state_label = if !self.status.is_some() {
+        let state_label = if self.status.is_none() {
             "未检测到守护进程"
         } else if self.online {
             "守护进程在线"
         } else {
             "数据已过期"
         };
-        let pill_tone = if !self.status.is_some() {
+        let pill_tone = if self.status.is_none() {
             C_AMBER
         } else if self.online {
             C_GREEN
@@ -613,24 +580,37 @@ impl App {
         .padding([6, 11])
         .style(move |_| pill_style(pill_tone));
 
+        let brand = row![
+            container(text("◆").size(16).color(Color::from_rgb(0.06, 0.08, 0.08)))
+                .padding([5, 7])
+                .style(mark_style),
+            text("vitalguard-rs").size(16).color(C_TEXT),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let tabs = row![
+            self.nav_button(Tab::Overview),
+            self.nav_button(Tab::Limits),
+            self.nav_button(Tab::Processes),
+            self.nav_button(Tab::History),
+            self.nav_button(Tab::Settings),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
         container(
             row![
-                column![
-                    text(self.tab.title()).size(22).color(C_TEXT),
-                    text(self.tab.subtitle()).size(12.5).color(C_MUTED),
-                ]
-                .spacing(3),
+                brand,
+                space::horizontal().width(22),
+                tabs,
                 space::horizontal().width(Fill),
                 pill,
-                button(text("刷新").size(12).color(C_TEXT))
-                    .padding([7, 12])
-                    .style(secondary_button)
-                    .on_press(Message::Refresh),
             ]
             .align_y(Alignment::Center)
             .width(Fill),
         )
-        .padding([16, 24])
+        .padding([10, 20])
         .width(Fill)
         .style(topbar_style)
         .into()
@@ -2466,18 +2446,6 @@ fn main_content_style(_theme: &Theme) -> container::Style {
 fn topbar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(C_BG.into()),
-        ..Default::default()
-    }
-}
-
-fn sidebar_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(C_BG.into()),
-        border: Border {
-            color: C_BORDER,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
         ..Default::default()
     }
 }

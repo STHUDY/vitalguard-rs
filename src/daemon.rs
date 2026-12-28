@@ -120,6 +120,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     let mut collector = Collector::new(interval, cfg.monitor.devices.clone());
     let mut classifier = Classifier::from_config(&cfg);
     let own_pid = Some(std::process::id());
+    let own_cgroup = own_cgroup_path();
     let cores = online_cores();
 
     let mut survival_policy = SurvivalPolicy::new();
@@ -294,7 +295,15 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         if need_full {
             match collector.collect(tick_start) {
                 Ok(snapshot) => {
-                    let classification = classifier.classify(&snapshot, own_pid);
+                    let mut classification = classifier.classify(&snapshot, own_pid);
+                    // Never let the survival guard limit its own daemon cgroup:
+                    // auto-protect it so it stays responsive enough to apply
+                    // limits and restore them on release.
+                    if let Some(cg) = &own_cgroup
+                        && !classification.protected_cgroups.contains(cg)
+                    {
+                        classification.protected_cgroups.push(cg.clone());
+                    }
                     if !opts.dry_run {
                         ipc_state.update_processes(build_process_infos(&snapshot, &classification));
                     }
@@ -870,6 +879,23 @@ fn build_process_infos(
         .collect()
 }
 
+/// Parse the unified cgroup v2 path from `/proc/self/cgroup` (`0::/path`).
+fn parse_own_cgroup(text: &str) -> Option<crate::core::model::CgroupPath> {
+    text.lines().find_map(|line| {
+        let path = line.strip_prefix("0::")?.trim();
+        if path.starts_with('/') {
+            Some(crate::core::model::CgroupPath::new(path))
+        } else {
+            None
+        }
+    })
+}
+
+fn own_cgroup_path() -> Option<crate::core::model::CgroupPath> {
+    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    parse_own_cgroup(&text)
+}
+
 fn process_kind_name(kind: ProcessKind) -> &'static str {
     match kind {
         ProcessKind::Critical => "critical",
@@ -1076,4 +1102,20 @@ fn log_tick(
         survival = %survival_state,
         "tick"
     );
+}
+
+#[cfg(test)]
+mod own_cgroup_tests {
+    use super::parse_own_cgroup;
+
+    #[test]
+    fn parses_unified_cgroup_path() {
+        let sample = "0::/system.slice/vitalguard-rs.service\n";
+        assert_eq!(
+            parse_own_cgroup(sample).unwrap().as_str(),
+            "/system.slice/vitalguard-rs.service"
+        );
+        assert!(parse_own_cgroup("12:cpu:/legacy\n").is_none());
+        assert!(parse_own_cgroup("0::relative\n").is_none());
+    }
 }

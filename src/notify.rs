@@ -121,12 +121,7 @@ pub fn engage_message(step: &SurvivalStep, protected_count: usize) -> (String, S
         reason_text
     );
     if !step.offenders.is_empty() {
-        let names: Vec<String> = step
-            .offenders
-            .iter()
-            .take(4)
-            .map(|o| short_cgroup(o.cgroup.as_str()))
-            .collect();
+        let names: Vec<String> = step.offenders.iter().take(4).map(offender_label).collect();
         let more = if step.offenders.len() > 4 {
             format!(" 等 {} 个", step.offenders.len())
         } else {
@@ -143,6 +138,43 @@ pub fn release_message() -> (String, String) {
         "vitalguard-rs：保活限制已解除".to_string(),
         "系统压力已恢复，所有临时 cgroup 限制已还原。".to_string(),
     )
+}
+
+/// Longest object/cgroup label shown verbatim in a notification.
+const MAX_OBJECT_LABEL_CHARS: usize = 32;
+/// Longest process-name label shown before truncating with an ellipsis.
+const MAX_PROCESS_LABEL_CHARS: usize = 20;
+
+/// Human-readable one-line label for an offender.
+///
+/// Short cgroup labels are kept as before. When the cgroup path is long
+/// (common for systemd app scopes with escaped unit names), prefer the
+/// process name(s) running inside it. If the process label itself is still
+/// too long, truncate it with `…` and append how many processes it covers.
+fn offender_label(offender: &crate::guard::survival::OffenderSpec) -> String {
+    let cgroup_label = short_cgroup(offender.cgroup.as_str());
+    if cgroup_label.chars().count() <= MAX_OBJECT_LABEL_CHARS {
+        return cgroup_label;
+    }
+    if offender.process_names.is_empty() {
+        return truncate_with_ellipsis(&cgroup_label, MAX_OBJECT_LABEL_CHARS);
+    }
+    let process_label = offender.process_names.join("、");
+    if process_label.chars().count() <= MAX_PROCESS_LABEL_CHARS {
+        return process_label;
+    }
+    let truncated = truncate_with_ellipsis(&process_label, MAX_PROCESS_LABEL_CHARS);
+    let count = offender.process_count.max(1);
+    format!("{truncated}（{count} 个进程）")
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn short_cgroup(path: &str) -> String {
@@ -315,7 +347,7 @@ mod tests {
     use super::*;
     use crate::config::SurvivalConfig;
     use crate::core::model::{CgroupPath, Snapshot};
-    use crate::guard::survival::{SurvivalPolicy, SurvivalState};
+    use crate::guard::survival::{OffenderSpec, SurvivalPolicy, SurvivalState};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -396,6 +428,71 @@ mod tests {
         assert!(settings.notify.allows_release());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    fn offender(cgroup: &str, process_names: &[&str], process_count: usize) -> OffenderSpec {
+        OffenderSpec {
+            cgroup: CgroupPath::new(cgroup),
+            cpu_quota_usec: 50_000,
+            cpu_period_usec: 100_000,
+            memory_high_bytes: 256 << 20,
+            memory_max_bytes: None,
+            io: None,
+            process_names: process_names
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            process_count,
+        }
+    }
+
+    #[test]
+    fn long_object_label_uses_process_name() {
+        let long_cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-ai.opencode.desktop@c6c307d3361b410b8e4e05c79d57b9f.service";
+        let label = offender_label(&offender(long_cgroup, &["opencode"], 1));
+        assert_eq!(label, "opencode");
+        assert!(!label.contains("service"));
+
+        let short = offender_label(&offender("/system.slice/job.service", &["job"], 1));
+        assert_eq!(short, "/system.slice/job.service");
+    }
+
+    #[test]
+    fn long_process_label_is_truncated_and_reports_process_count() {
+        let long_cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-very-long-unit-name.service";
+        let label = offender_label(&offender(
+            long_cgroup,
+            &["verylongprocessnamealpha", "verylongprocessnamebeta"],
+            7,
+        ));
+        assert!(label.starts_with("verylongprocessname…"), "label={label}");
+        assert!(label.ends_with("（7 个进程）"), "label={label}");
+        assert!(label.chars().count() <= MAX_PROCESS_LABEL_CHARS + "（7 个进程）".chars().count());
+
+        let single_long =
+            offender_label(&offender(long_cgroup, &["averyveryverylongprocessname"], 1));
+        assert!(single_long.ends_with("（1 个进程）"), "label={single_long}");
+    }
+
+    #[test]
+    fn long_cgroup_without_process_names_is_still_bounded() {
+        let long_cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-ai.opencode.desktop@c6c307d3361b410b8e4e05c79d57b9f.service";
+        let label = offender_label(&offender(long_cgroup, &[], 0));
+        assert!(label.ends_with('…'), "label={label}");
+        assert!(label.chars().count() <= MAX_OBJECT_LABEL_CHARS);
+    }
+
+    #[test]
+    fn engage_message_uses_process_name_for_long_offenders() {
+        let mut step = step_for_engage();
+        step.offenders = vec![offender(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-ai.opencode.desktop@c6c307d3361b410b8e4e05c79d57b9f.service",
+            &["opencode"],
+            2,
+        )];
+        let (_, body) = engage_message(&step, 3);
+        assert!(body.contains("限制对象：opencode"), "body={body}");
+        assert!(!body.contains("c6c307d"), "body={body}");
     }
 
     fn step_for_engage() -> SurvivalStep {

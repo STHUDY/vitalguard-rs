@@ -61,6 +61,11 @@ pub struct OffenderSpec {
     pub memory_high_bytes: u64,
     pub memory_max_bytes: Option<u64>,
     pub io: Option<IoLimitSpec>,
+    /// Distinct process names (comm) running in this cgroup, most frequent first.
+    /// Used to make user-facing notifications readable instead of showing raw cgroup paths.
+    pub process_names: Vec<String>,
+    /// Total number of matched processes in this cgroup.
+    pub process_count: usize,
 }
 
 impl fmt::Display for OffenderSpec {
@@ -467,6 +472,32 @@ fn select_protected_limits(
     out
 }
 
+/// Collect readable process names for a cgroup so notifications can show
+/// process names instead of long, systemd-generated cgroup paths.
+fn cgroup_process_info(
+    snapshot: &Snapshot,
+    cg: &crate::core::model::CgroupSample,
+) -> (Vec<String>, usize) {
+    let members: BTreeSet<_> = cg.members.iter().copied().collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total = 0usize;
+    for proc in &snapshot.processes {
+        if proc.cgroup != cg.path && !members.contains(&proc.key) {
+            continue;
+        }
+        let comm = proc.comm.trim();
+        if comm.is_empty() {
+            continue;
+        }
+        total += 1;
+        *counts.entry(comm.to_string()).or_insert(0) += 1;
+    }
+    let mut ordered: Vec<(String, usize)> = counts.into_iter().collect();
+    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let names = ordered.into_iter().map(|(name, _)| name).collect();
+    (names, total)
+}
+
 /// 选择非保护的重负载 cgroup（offender）并计算其 CPU/内存/IO 硬上限。
 ///
 /// 候选条件（满足任一）：CPU% 超阈值、读写合计超阈值、或内存触发时内存占用超阈值；
@@ -594,6 +625,7 @@ fn select_offenders(
             } else {
                 None
             };
+            let (process_names, process_count) = cgroup_process_info(snapshot, cg);
             OffenderSpec {
                 cgroup: cg.path.clone(),
                 cpu_quota_usec: quota,
@@ -601,6 +633,8 @@ fn select_offenders(
                 memory_high_bytes: memory_high,
                 memory_max_bytes: memory_max,
                 io: io.clone(),
+                process_names,
+                process_count,
             }
         })
         .collect()
@@ -2038,6 +2072,53 @@ mod tests {
                 .any(|o| o.cgroup.as_str() == "/user.slice/u/first.scope"),
             "idle old offender should no longer be in the desired set"
         );
+    }
+
+    #[test]
+    fn offender_carries_process_names_and_count_from_snapshot() {
+        use crate::core::model::ProcessSample;
+
+        let mut snap = snapshot(
+            mem(700, 40),
+            vec![cg("/user.slice/u/encode.scope", 150.0, 10 << 20, 128 << 20)],
+            1.0,
+        );
+        let group = CgroupPath::new("/user.slice/u/encode.scope");
+        let proc_sample = |pid: u32, comm: &str| ProcessSample {
+            key: ProcessKey { pid, starttime: 1 },
+            comm: comm.to_string(),
+            state: "R".to_string(),
+            uid: 1000,
+            cgroup: group.clone(),
+            read_bps: 0,
+            write_bps: 0,
+            read_bytes_total: 0,
+            write_bytes_total: 0,
+            exe: None,
+            cmdline: Vec::new(),
+            is_kernel_thread: false,
+        };
+        snap.processes = vec![
+            proc_sample(10, "ffmpeg"),
+            proc_sample(11, "ffmpeg"),
+            proc_sample(12, "sh"),
+        ];
+        let (names, count) = cgroup_process_info(&snap, &snap.cgroups[0]);
+        assert_eq!(names, vec!["ffmpeg".to_string(), "sh".to_string()]);
+        assert_eq!(count, 3);
+
+        let cfg = loaded_survival_cfg();
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        policy.step(&snap, &cfg, t0, 2);
+        let step = policy.step(&snap, &cfg, t0 + std::time::Duration::from_millis(500), 2);
+        let offender = step
+            .offenders
+            .iter()
+            .find(|o| o.cgroup == group)
+            .expect("encode.scope should be an offender");
+        assert_eq!(offender.process_names[0], "ffmpeg");
+        assert_eq!(offender.process_count, 3);
     }
 
     #[test]

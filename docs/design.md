@@ -321,7 +321,7 @@ full avg10=0.05 avg60=0.06 avg300=1.48 total=33228883
 **关键 cgroup 保护（只调高，不调低）**
 
 - `protected_cgroups` **没有代码内置默认值**：示例 `config/10-system.toml` 提供 `/system.slice/ssh.service`、`/system.slice/systemd-logind.service`、`/system.slice/dbus.service`、`/system.slice/systemd-journald.service`。多个配置文件中的 `protected_cgroups` 按 `-c` 顺序拼接，用户可按本机环境追加。
-- 动作：`cpu.weight` 提升到 `critical_cpu_weight=10000`；`memory.low` 提升到 `critical_memory_low_bytes=16 MiB`。若目标 cgroup 所在 slice 未启用 `cpu` 控制器（实测 `system.slice` 原为 `memory pids`），先沿祖先链在 `cgroup.subtree_control` 写 `+cpu`（写前记录原值，随 journal 还原）。
+- 动作：`cpu.weight` 提升到 `critical_cpu_weight=10000`；`memory.low` 按受保护 cgroup 当前工作集动态提高为 `max(critical_memory_low_bytes, 当前 memory.current + max(32MiB, 25%×current))`（上限 25%×MemTotal），让内核在祖先 `app.slice` 回收时优先跳过其完整工作集；同时设置 `memory.min = min(current, 256 MiB)` 作为有界硬保底，所有受保护 cgroup 的 `memory.min` 总和按 10%×MemTotal 等比缩放。两者连同 `cpu.weight` 均写入 write-ahead journal，释放时还原。若目标 cgroup 所在 slice 未启用 `cpu` 控制器（实测 `system.slice` 原为 `memory pids`），先沿祖先链在 `cgroup.subtree_control` 写 `+cpu`（写前记录原值，随 journal 还原）。
 
 **受保护 cgroup 自身超高占用时的上限（protected ceilings）**
 
@@ -339,13 +339,13 @@ full avg10=0.05 avg60=0.06 avg300=1.48 total=33228883
   - `read_bps + write_bps >= offender_min_io_bps=10 MiB/s`；
   - 内存触发时 `memory.current >= max(offender_min_memory_bytes=16 MiB, memory_trigger_ratio=5% × MemTotal)`（避免把只是常驻内存、CPU/IO 空闲的服务当成 offender）。
 - 排序得分：`cpu_pct/100 + io_bps/50MiB + memory_current/256MiB`（内存触发时优先按 `memory.current` 降序，再按综合得分）。
-- **动态最大 offender 数（渐进增加成员）**（`dynamic_max_offenders=true` 默认）：有效上限 `cap = max(max_offenders, clamp(cores/2, 2, 8))`。进入保活时先只限制排序最靠前的 1 个非保护重负载 cgroup；只要压力持续，每 5 秒从候选中再选 1 个当前最重的非保护 cgroup 加入限制集合，直到达到 `cap` 或没有更多合格候选。已加入的成员只要 cgroup 仍存在且未被保护，就不会因排名变化被替换（仅在 cgroup 消失/变为受保护时移除并按同样节奏补位），因此不会出现 3↔4↔5 的目标轮换。候选排序：优先限制（bulk）优先，内存触发时按 `memory.current` 降序，否则按综合得分降序；CPU 总配额与 offender 内存总预算在所有成员之间共享，成员越多单个上限越平滑。关闭开关则严格按 `max_offenders` 固定取前 K 个。
+- **动态 offender 数（不设数量上限，渐进增加成员 + 严重压力立即补齐）**（`dynamic_max_offenders=true` 默认）：不再按 CPU 核数设上限，也不受 `max_offenders` 限制；数量只由合格候选池与压力决定。进入保活时先只限制排序最靠前的 1 个非保护重负载 cgroup；只要压力持续，每 5 秒从候选中再选 1 个当前最重的非保护 cgroup 加入限制集合，直到没有更多合格候选。已加入的成员只要 cgroup 仍存在且未被保护，就不会因排名变化被替换（仅在 cgroup 消失/变为受保护时移除并补位），因此不会出现 3↔4↔5 的目标轮换。若检测到严重压力（内存 PSI some avg10 ≥50%、CPU PSI ≥80%、IO PSI ≥60%，或 MemAvailable < 触发阈值的一半），则进入保活时或压力突增当刻立即把当前所有合格非保护候选一次性全部加入，不再逐个等待。候选排序：优先限制（bulk）优先，内存触发时按 `memory.current` 降序，否则按综合得分降序；CPU 总配额与 offender 内存总预算在所有成员之间共享，成员越多单个上限越平滑。关闭开关则严格按 `max_offenders` 固定取前 K 个。
 - 动作（按 cgroup v2 实际可用接口，写入前确保控制器沿祖先链启用并记录 subtree 原值）：
   - `cpu.max`：可用总核数 `allowed = max(cores - reserve_cpus=1, 0.5×cores)`，平均分给 K 个 offender（2 核 + 1 个 offender ⇒ 1 核 `100000 100000`；2 个 offender ⇒ 各 0.5 核）——为 SSH/系统保留 CPU；
   - `memory.high`：**动态计算**，不是简单按 MemTotal 比例：`reserve = max(mem_available_min_bytes, ratio×MemTotal)`，`cap_total = clamp(Σoffender.memory.current + MemAvailable − reserve, floor_total, offender_memory_ratio×MemTotal)`，再按各 offender 当前内存占比分配，单个不低于 `offender_memory_min_bytes=64 MiB`；这样在已被系统服务占用大部分内存的小主机上不会给出过宽的 cap（实测 700 MiB 主机原固定 35% ⇒ 245 MiB 仍不够，改为动态后编译会话被压到 64 MiB，MemAvailable 稳定在 80–120 MiB）；
   - `memory.max`（默认关闭，`enable_memory_max=true` 时设为 `memory.high × memory_max_ratio(1.5)`，可能 OOM-kill 编译进程，仅作为极限保活手段）；
   - `io.max`（`apply_io_limits=true` 默认）：`rbps=50 MiB/s, wbps=20 MiB/s, riops=2000, wiops=1000`，保留其他设备行；无法启用 `io` 控制器时跳过并记录 debug 日志。
-- 所有被修改文件（`cpu.weight`、`memory.low`、`cpu.max`、`memory.high`、`memory.max`、`io.max`）与祖先 `cgroup.subtree_control` 原值均先写入 `/run/vitalguard-rs/survival-journal.json`（write-ahead，原子 rename）；释放、进程退出、下次启动 `recover()` 时还原。禁用控制器可能瞬时 `EBUSY`，释放时短重试，未完成的条目保留在 journal 并在后续 tick/退出/下次启动继续重试。
+- 所有被修改文件（`cpu.weight`、`memory.low`、`memory.min`、`cpu.max`、`memory.high`、`memory.max`、`io.max`）与祖先 `cgroup.subtree_control` 原值均先写入 `/run/vitalguard-rs/survival-journal.json`（write-ahead，原子 rename）；释放、进程退出、下次启动 `recover()` 时还原。禁用控制器可能瞬时 `EBUSY`，释放时短重试，未完成的条目保留在 journal 并在后续 tick/退出/下次启动继续重试。
 
 **高压持续期的聚合预算与目标稳定性（v0.2.1 增强）**
 

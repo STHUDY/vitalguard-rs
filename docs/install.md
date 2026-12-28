@@ -8,12 +8,12 @@
 
 | 格式 | 文件示例 | 适用系统 | 安装方式 |
 |---|---|---|---|
-| Arch / pacman | `vitalguard-rs-0.2.1-15-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
-| Debian / apt | `vitalguard-rs_0.2.1-15_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
-| RPM / yum / dnf | `vitalguard-rs-0.2.1-15.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
+| Arch / pacman | `vitalguard-rs-0.2.1-16-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
+| Debian / apt | `vitalguard-rs_0.2.1-16_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
+| RPM / yum / dnf | `vitalguard-rs-0.2.1-16.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
 | 普通二进制 | `vitalguard-rs-0.2.1-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
-| GUI（Arch / pacman） | `vitalguard-rs-gui-0.2.1-15-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>`，依赖 `vitalguard-rs` |
-| GUI（Debian / apt） | `vitalguard-rs-gui_0.2.1-15_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>`，依赖 `vitalguard-rs` |
+| GUI（Arch / pacman） | `vitalguard-rs-gui-0.2.1-16-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>`，依赖 `vitalguard-rs` |
+| GUI（Debian / apt） | `vitalguard-rs-gui_0.2.1-16_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>`，依赖 `vitalguard-rs` |
 | GUI（普通二进制） | `vitalguard-rs-gui-0.2.1-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后运行 `./scripts/install-desktop.sh` 可选注册图标/桌面入口 |
 
 0.2.0 起，主仓库发布树在 `gui/` 目录同时包含 `vitalguard-rs-gui` 完整源码（独立 orphan 分支 `vitalguard-rs-gui` 同步维护，版本与主程序统一）。GUI 包依赖主程序包 `vitalguard-rs`，请一起安装；GUI 以当前普通用户身份运行，通过 Unix socket 与 daemon 通讯。
@@ -87,7 +87,7 @@ GUI 包不包含 systemd 服务；运行依赖主程序包提供的 `vitalguard-
 | `/run/vitalguard-rs/survival-journal.json.corrupt` | journal 损坏或无法读取时的副本 | 仅在恢复失败时出现；daemon 会拒绝继续写入，需人工检查处理后清理 |
 | `/run/vitalguard-rs.sock` | CLI 与后台进程通信的 socket | 规划中（当前版本尚未创建） |
 | systemd journal | 服务日志（`journalctl -u vitalguard-rs`） | 由系统日志统一管理 |
-| cgroup 控制文件 | 保活模式会临时写入 `cpu.weight`、`memory.low`、`cpu.max`、`memory.high`、`memory.max`、`io.max` 以及祖先的 `cgroup.subtree_control` | 释放/退出时还原；具体位置由系统 cgroup 层级决定，不是普通文件 |
+| cgroup 控制文件 | 保活模式会临时写入 `cpu.weight`、`memory.low`、`memory.min`、`cpu.max`、`memory.high`、`memory.max`、`io.max` 以及祖先的 `cgroup.subtree_control` | 释放/退出时还原；具体位置由系统 cgroup 层级决定，不是普通文件 |
 
 > 重要：**卸载前先停止服务**，让程序按 journal 还原所有 cgroup 修改。如果曾经强杀进程且未正常退出，建议先重启系统，或在确认 `/run/vitalguard-rs/survival-journal.json` 已被下次启动恢复处理后再卸载。
 

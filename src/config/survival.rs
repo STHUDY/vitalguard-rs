@@ -45,13 +45,13 @@ pub struct SurvivalConfig {
     pub protected_cgroups: Vec<String>,
     pub exclude_cgroups: Vec<String>,
     pub reserve_cpus: f64,
-    /// Fixed maximum offender count when `dynamic_max_offenders = false`; in
-    /// dynamic mode it is the minimum ceiling (see `dynamic_max_offenders`).
+    /// Fixed offender count when `dynamic_max_offenders = false`; ignored as a
+    /// cap in dynamic mode.
     pub max_offenders: usize,
-    /// Dynamically grow the offender cohort from CPU cores (cap `max(
-    /// max_offenders, clamp(cores/2, 2, 8))`): start with one heavy
-    /// non-protected cgroup and add one more every 5s while pressure persists,
-    /// keeping existing members instead of rotating the set.
+    /// Dynamically grow the offender cohort with no count cap: start with one
+    /// heavy non-protected cgroup, add one more every 5s while pressure
+    /// persists (keeping existing members instead of rotating), and add every
+    /// qualified candidate immediately under severe pressure.
     pub dynamic_max_offenders: bool,
     pub offender_min_memory_bytes: u64,
     /// A cgroup triggered only by memory pressure must hold at least this

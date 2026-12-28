@@ -43,6 +43,7 @@ pub struct ProtectionSpec {
     pub cgroup: CgroupPath,
     pub cpu_weight: u32,
     pub memory_low_bytes: u64,
+    pub memory_min_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +151,11 @@ const OFFENDER_MIN_HOLD: Duration = Duration::from_secs(5);
 /// non-protected heavy candidate at this interval while pressure persists.
 const OFFENDER_RAMP_INITIAL: usize = 1;
 const OFFENDER_RAMP_INTERVAL: Duration = Duration::from_secs(5);
-const DYNAMIC_OFFENDER_CAP_MAX: usize = 8;
+/// Severe-pressure thresholds that switch the ramp from one-at-a-time to
+/// immediately adding every qualified non-protected candidate.
+const SEVERE_MEM_PSI: f64 = 50.0;
+const SEVERE_CPU_PSI: f64 = 80.0;
+const SEVERE_IO_PSI: f64 = 60.0;
 /// Aggregate budget controller: keep a small headroom above the *current*
 /// aggregate usage so app.slice memory.high caps future growth without forcing
 /// synchronous reclaim (which froze every desktop window when the budget was
@@ -161,6 +166,14 @@ const BUDGET_HEADROOM_RATIO: f64 = 0.01;
 const BUDGET_FLOOR_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const BUDGET_FLOOR_RATIO: f64 = 0.10;
 const BUDGET_SWAP_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// Protected cgroup memory hardening: memory.low covers the live working set
+/// plus headroom (soft reclaim protection); memory.min reserves a bounded hard
+/// floor, with a global budget so protected lists cannot lock all RAM.
+const PROTECTED_LOW_HEADROOM_MIN_BYTES: u64 = 32 * 1024 * 1024;
+const PROTECTED_LOW_HEADROOM_RATIO: f64 = 0.25;
+const PROTECTED_LOW_MAX_RATIO: f64 = 0.25;
+const PROTECTED_MIN_PER_CGROUP_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const PROTECTED_MIN_TOTAL_RATIO: f64 = 0.10;
 
 /// Pure survival-guard state machine (testable without cgroupfs).
 pub struct SurvivalPolicy {
@@ -309,7 +322,11 @@ impl SurvivalPolicy {
                     self.high_count = self.high_count.saturating_add(1);
                     if self.high_count >= cfg.trigger_samples {
                         let initial_limit = if cfg.dynamic_max_offenders {
-                            OFFENDER_RAMP_INITIAL
+                            if severe_pressure(snapshot, cfg) {
+                                usize::MAX
+                            } else {
+                                OFFENDER_RAMP_INITIAL
+                            }
                         } else {
                             cfg.max_offenders.max(1)
                         };
@@ -349,7 +366,7 @@ impl SurvivalPolicy {
                         self.last_offender_change = Some(now);
                         self.budgets.clear();
                         self.last_budget_adjust = None;
-                        self.protection = build_protection(cfg, extra_protected);
+                        self.protection = build_protection(snapshot, cfg, extra_protected);
                         self.protected_limits = select_protected_limits(
                             snapshot,
                             cfg,
@@ -380,7 +397,7 @@ impl SurvivalPolicy {
                     // Re-evaluate targets while pressure persists so a new heavy
                     // cgroup replaces an old offender that has gone idle, but
                     // debounce membership changes to avoid thrashing the cohort.
-                    self.protection = build_protection(cfg, extra_protected);
+                    self.protection = build_protection(snapshot, cfg, extra_protected);
                     self.protected_limits = select_protected_limits(
                         snapshot,
                         cfg,
@@ -531,13 +548,13 @@ impl SurvivalPolicy {
             }
         }
         let removed = names.len() != self.offenders.len();
-        let cap = effective_offender_cap(cores, cfg);
+        let severe = severe_pressure(snapshot, cfg);
         let due = self
             .last_offender_change
             .map(|t| now.saturating_duration_since(t) >= OFFENDER_RAMP_INTERVAL)
             .unwrap_or(true);
         let mut added = 0usize;
-        if names.len() < cap && (names.is_empty() || removed || due) {
+        if severe || names.is_empty() || removed || due {
             let ranked = rank_offender_candidates(
                 snapshot,
                 cfg,
@@ -545,13 +562,13 @@ impl SurvivalPolicy {
                 extra_protected,
                 preferred_offenders,
             );
-            let add_target = if names.is_empty() {
-                OFFENDER_RAMP_INITIAL.max(1)
+            let add_target = if severe || names.is_empty() {
+                usize::MAX
             } else {
                 1
             };
             for cand in ranked {
-                if names.len() >= cap || added >= add_target {
+                if added >= add_target {
                     break;
                 }
                 if !names.contains(&cand.cg.path) {
@@ -943,23 +960,61 @@ fn pressure_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> (Vec<String>, 
 
 /// 根据 `protected_cgroups` 配置与分类器额外保护 cgroup 生成保护规格
 /// （去重；不判断 cgroup 是否存在，由执行器跳过缺失项）。
-fn build_protection(cfg: &SurvivalConfig, extra_protected: &[CgroupPath]) -> Vec<ProtectionSpec> {
+fn build_protection(
+    snapshot: &Snapshot,
+    cfg: &SurvivalConfig,
+    extra_protected: &[CgroupPath],
+) -> Vec<ProtectionSpec> {
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut paths = Vec::new();
     let configured = cfg
         .protected_cgroups
         .iter()
         .map(|raw| CgroupPath::new(raw.as_str()));
     for path in configured.chain(extra_protected.iter().cloned()) {
         if seen.insert(path.clone()) {
-            out.push(ProtectionSpec {
-                cgroup: path,
-                cpu_weight: cfg.critical_cpu_weight,
-                memory_low_bytes: cfg.critical_memory_low_bytes,
-            });
+            paths.push(path);
         }
     }
-    out
+    let total_bytes = snapshot
+        .memory
+        .map(|m| m.total_kb.saturating_mul(1024))
+        .unwrap_or(0);
+    let low_cap = if total_bytes > 0 {
+        ((total_bytes as f64 * PROTECTED_LOW_MAX_RATIO) as u64).max(cfg.critical_memory_low_bytes)
+    } else {
+        u64::MAX
+    };
+    let mut desired_min: Vec<u64> = Vec::with_capacity(paths.len());
+    let mut specs: Vec<ProtectionSpec> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let current = group_memory_current_bytes(snapshot, &path);
+        let headroom = ((current as f64 * PROTECTED_LOW_HEADROOM_RATIO) as u64)
+            .max(PROTECTED_LOW_HEADROOM_MIN_BYTES);
+        let memory_low = current
+            .saturating_add(headroom)
+            .max(cfg.critical_memory_low_bytes)
+            .min(low_cap)
+            .max(cfg.critical_memory_low_bytes);
+        let min = current.min(PROTECTED_MIN_PER_CGROUP_MAX_BYTES);
+        desired_min.push(min);
+        specs.push(ProtectionSpec {
+            cgroup: path,
+            cpu_weight: cfg.critical_cpu_weight,
+            memory_low_bytes: memory_low,
+            memory_min_bytes: min,
+        });
+    }
+    // Bound the total hard reservation to PROTECTED_MIN_TOTAL_RATIO of RAM.
+    let sum_min: u64 = desired_min.iter().copied().fold(0u64, u64::saturating_add);
+    let total_min_budget = (total_bytes as f64 * PROTECTED_MIN_TOTAL_RATIO) as u64;
+    if total_bytes > 0 && sum_min > total_min_budget && sum_min > 0 {
+        for (spec, desired) in specs.iter_mut().zip(desired_min) {
+            spec.memory_min_bytes =
+                ((desired as u128 * total_min_budget as u128) / sum_min as u128) as u64;
+        }
+    }
+    specs
 }
 
 /// Effective protected prefix set: configured `[survival].protected_cgroups`
@@ -1093,21 +1148,33 @@ fn cgroup_process_info(
     (names, total)
 }
 
+/// Detect a sharp/severe pressure spike: any PSI some avg10 above the severe
+/// threshold, or MemAvailable below half of the engage threshold. Under severe
+/// pressure the ramp adds every qualified non-protected candidate immediately
+/// instead of waiting one per interval.
+fn severe_pressure(snapshot: &Snapshot, cfg: &SurvivalConfig) -> bool {
+    let mem_psi = snapshot
+        .memory_pressure
+        .map(|p| p.some.avg10)
+        .unwrap_or(0.0);
+    let cpu_psi = snapshot.cpu_pressure.map(|p| p.some.avg10).unwrap_or(0.0);
+    let io_psi = snapshot.psi.some.avg10;
+    let severe_avail = snapshot.memory.as_ref().is_some_and(|m| {
+        let engage = memory_available_limit_bytes(m.total_kb, cfg);
+        m.available_kb.saturating_mul(1024) < engage / 2
+    });
+    mem_psi >= SEVERE_MEM_PSI
+        || cpu_psi >= SEVERE_CPU_PSI
+        || io_psi >= SEVERE_IO_PSI
+        || severe_avail
+}
+
 /// A ranked non-protected heavy cgroup candidate.
 struct OffenderCandidate<'a> {
     cg: &'a crate::core::model::CgroupSample,
     score: f64,
     memory: u64,
     preferred: bool,
-}
-
-fn effective_offender_cap(cores: usize, cfg: &SurvivalConfig) -> usize {
-    if cfg.dynamic_max_offenders {
-        let auto = (cores / 2).clamp(2, DYNAMIC_OFFENDER_CAP_MAX);
-        cfg.max_offenders.max(auto).max(1)
-    } else {
-        cfg.max_offenders.max(1)
-    }
 }
 
 /// Rank eligible non-protected heavy cgroups. Candidate condition (any):
@@ -1383,7 +1450,7 @@ type OffenderSig = (String, u64, u64, u64, Option<u64>, IoSig);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedSignature {
-    protection: Vec<(String, u32, u64)>,
+    protection: Vec<(String, u32, u64, u64)>,
     protected_limits: Vec<ProtectedLimitSig>,
     offenders: Vec<OffenderSig>,
     budgets: Vec<BudgetSig>,
@@ -1396,7 +1463,7 @@ impl AppliedSignature {
             io.as_ref()
                 .map(|io| (io.read_bps, io.write_bps, io.read_iops, io.write_iops))
         };
-        let mut protection: Vec<(String, u32, u64)> = step
+        let mut protection: Vec<(String, u32, u64, u64)> = step
             .protection
             .iter()
             .map(|p| {
@@ -1404,6 +1471,7 @@ impl AppliedSignature {
                     p.cgroup.as_str().to_string(),
                     p.cpu_weight,
                     p.memory_low_bytes,
+                    p.memory_min_bytes,
                 )
             })
             .collect();
@@ -1728,6 +1796,28 @@ impl SurvivalActuator {
                     }
                 }
                 Err(e) => debug!(cgroup = cg, error = %e, "memory.low not readable; skipped"),
+            }
+        }
+        // memory.min: bounded hard floor so protected working sets are not
+        // reclaimed/swapped under severe global pressure. Restored via journal.
+        if spec.memory_min_bytes > 0 {
+            if let Err(e) = self.ensure_controller(cg, "memory") {
+                debug!(cgroup = cg, error = %e, "memory controller unavailable for protection");
+            }
+            match read_cg_file(cg, "memory.min") {
+                Ok(original) => {
+                    let orig_val = original.trim().parse::<u64>().unwrap_or(0);
+                    let desired = orig_val.max(spec.memory_min_bytes);
+                    if desired > orig_val {
+                        if let Err(e) = self.apply_file(cg, "memory.min", &desired.to_string(), &[])
+                        {
+                            warn!(cgroup = cg, error = %e, "failed to raise memory.min");
+                        } else {
+                            debug!(cgroup = cg, memory_min = desired, "raised memory.min");
+                        }
+                    }
+                }
+                Err(e) => debug!(cgroup = cg, error = %e, "memory.min not readable; skipped"),
             }
         }
     }
@@ -2190,6 +2280,9 @@ fn desired_entry_keys(step: &SurvivalStep, devices: &[DeviceRef]) -> BTreeSet<(S
         add(spec.cgroup.as_str(), "cpu.weight");
         if spec.memory_low_bytes > 0 {
             add(spec.cgroup.as_str(), "memory.low");
+        }
+        if spec.memory_min_bytes > 0 {
+            add(spec.cgroup.as_str(), "memory.min");
         }
     }
     for limit in &step.protected_limits {
@@ -3116,10 +3209,54 @@ mod tests {
     }
 
     #[test]
+    fn protection_low_and_min_follow_working_set_and_global_budget() {
+        let cfg = loaded_survival_cfg();
+        let gui = CgroupPath::new("/user.slice/u/app.slice/app-gui.service");
+        let ssh = CgroupPath::new("/system.slice/ssh.service");
+        let snap = snapshot(
+            mem(31_000, 2_000),
+            vec![
+                cg(gui.as_str(), 10.0, 1 << 20, 200 << 20),
+                cg(ssh.as_str(), 1.0, 1 << 20, 8 << 20),
+            ],
+            0.0,
+        );
+        let specs = build_protection(&snap, &cfg, &[gui.clone(), ssh.clone()]);
+        let g = specs.iter().find(|p| p.cgroup == gui).unwrap();
+        let s = specs.iter().find(|p| p.cgroup == ssh).unwrap();
+        assert!(
+            g.memory_low_bytes >= (200u64 << 20) + (32u64 << 20),
+            "memory.low must cover the full working set plus headroom"
+        );
+        assert_eq!(g.memory_min_bytes, 200u64 << 20);
+        assert!(s.memory_low_bytes >= (8u64 << 20) + (32u64 << 20));
+        assert_eq!(s.memory_min_bytes, 8u64 << 20);
+
+        // Many protected cgroups: total hard memory.min is capped at 10% RAM.
+        let total_mb = 31_000u64;
+        let mut many = Vec::new();
+        let mut protected = Vec::new();
+        for i in 0..20 {
+            let path = CgroupPath::new(format!("/user.slice/u/app-{i}.scope"));
+            many.push(cg(path.as_str(), 10.0, 1 << 20, 250 << 20));
+            protected.push(path);
+        }
+        let snap = snapshot(mem(total_mb, 2_000), many, 0.0);
+        let specs = build_protection(&snap, &cfg, &protected);
+        let sum_min: u64 = specs.iter().map(|p| p.memory_min_bytes).sum();
+        let budget = ((total_mb * 1024 * 1024) as f64 * 0.10) as u64;
+        assert!(sum_min <= budget, "sum_min={sum_min} budget={budget}");
+        assert!(sum_min > 0);
+        for spec in &specs {
+            assert!(spec.memory_min_bytes <= spec.memory_low_bytes);
+        }
+    }
+
+    #[test]
     fn dynamic_offenders_ramp_up_gradually_and_keep_existing_members() {
-        // CPU pressure with 12 equal heavy candidates on 16 cores: dynamic cap
-        // is max(3, clamp(16/2, 2, 8)) = 8. Start with 1 offender and add one
-        // more every 5s while pressure persists; never swap existing members.
+        // CPU pressure with 12 equal heavy candidates on 2 cores: dynamic mode
+        // has no core-based cap. Start with 1 offender and add one more every
+        // 5s while pressure persists; never swap existing members.
         let mut cfg = loaded_survival_cfg();
         cfg.max_offenders = 3;
         cfg.dynamic_max_offenders = true;
@@ -3136,17 +3273,17 @@ mod tests {
             })
             .collect();
         let mut snap = snapshot(mem(31_000, 10_000), cgroups, 0.0);
-        snap.cpu_pressure = Some(psi(80.0));
-        policy.step(&snap, &cfg, t0, 16);
+        snap.cpu_pressure = Some(psi(60.0));
+        policy.step(&snap, &cfg, t0, 2);
         let t_engage = t0 + Duration::from_secs(1);
-        let step = policy.step(&snap, &cfg, t_engage, 16);
+        let step = policy.step(&snap, &cfg, t_engage, 2);
         assert!(step.newly_engaged);
         assert_eq!(step.offenders.len(), 1, "ramp starts with one offender");
         let first = step.offenders[0].cgroup.clone();
 
         // Before the ramp interval elapses the cohort does not grow.
         let mut t = t_engage + Duration::from_secs(2);
-        let step = policy.step(&snap, &cfg, t, 16);
+        let step = policy.step(&snap, &cfg, t, 2);
         assert_eq!(step.offenders.len(), 1);
 
         let mut previous_set: BTreeSet<String> = step
@@ -3154,9 +3291,9 @@ mod tests {
             .iter()
             .map(|o| o.cgroup.as_str().to_string())
             .collect();
-        for expected in 2..=8usize {
+        for expected in 2..=12usize {
             t += Duration::from_secs(5);
-            let step = policy.step(&snap, &cfg, t, 16);
+            let step = policy.step(&snap, &cfg, t, 2);
             assert_eq!(
                 step.offenders.len(),
                 expected,
@@ -3174,10 +3311,10 @@ mod tests {
             assert!(step.offenders.iter().any(|o| o.cgroup == first));
             previous_set = set;
         }
-        // At the dynamic cap the cohort stays stable even under pressure.
+        // Once all qualified candidates are included the cohort stays stable.
         t += Duration::from_secs(10);
-        let step = policy.step(&snap, &cfg, t, 16);
-        assert_eq!(step.offenders.len(), 8);
+        let step = policy.step(&snap, &cfg, t, 2);
+        assert_eq!(step.offenders.len(), 12);
         let capped_set: BTreeSet<String> = step
             .offenders
             .iter()
@@ -3189,8 +3326,8 @@ mod tests {
         cfg.dynamic_max_offenders = false;
         cfg.max_offenders = 2;
         let mut policy = SurvivalPolicy::new();
-        policy.step(&snap, &cfg, t0, 16);
-        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
+        policy.step(&snap, &cfg, t0, 2);
+        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 2);
         assert_eq!(step.offenders.len(), 2);
 
         // Memory pressure where one app dominates: ramp starts from that app
@@ -3222,6 +3359,49 @@ mod tests {
             step.offenders
                 .iter()
                 .any(|o| o.cgroup.as_str() == "/user.slice/u/small.scope")
+        );
+    }
+
+    #[test]
+    fn severe_pressure_adds_all_qualified_offenders_immediately() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.max_offenders = 3;
+        cfg.dynamic_max_offenders = true;
+        let t0 = Instant::now();
+        let cgroups: Vec<_> = (0..10)
+            .map(|i| {
+                cg(
+                    &format!("/user.slice/u/app-{i}.scope"),
+                    100.0,
+                    10 << 20,
+                    200 << 20,
+                )
+            })
+            .collect();
+        // Severe CPU PSI (>= 80%) at engagement: all qualified candidates are
+        // capped immediately, regardless of max_offenders or core count.
+        let mut severe = snapshot(mem(31_000, 10_000), cgroups.clone(), 0.0);
+        severe.cpu_pressure = Some(psi(85.0));
+        let mut policy = SurvivalPolicy::new();
+        policy.step(&severe, &cfg, t0, 2);
+        let step = policy.step(&severe, &cfg, t0 + Duration::from_secs(1), 2);
+        assert!(step.newly_engaged);
+        assert_eq!(step.offenders.len(), 10);
+
+        // Mild pressure starts with one; when PSI jumps to severe mid-episode,
+        // every remaining qualified candidate is added in the next tick.
+        let mut mild = snapshot(mem(31_000, 10_000), cgroups, 0.0);
+        mild.cpu_pressure = Some(psi(60.0));
+        let mut policy = SurvivalPolicy::new();
+        policy.step(&mild, &cfg, t0, 2);
+        let t_eng = t0 + Duration::from_secs(1);
+        let step = policy.step(&mild, &cfg, t_eng, 2);
+        assert_eq!(step.offenders.len(), 1);
+        let step = policy.step(&severe, &cfg, t_eng + Duration::from_secs(2), 2);
+        assert_eq!(
+            step.offenders.len(),
+            10,
+            "severe spike must add all remaining qualified candidates immediately"
         );
     }
 

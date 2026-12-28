@@ -897,6 +897,7 @@ fn protection_status(p: &ProtectionSpec) -> ProtectionStatus {
         cgroup: p.cgroup.as_str().to_string(),
         cpu_weight: p.cpu_weight,
         memory_low_bytes: p.memory_low_bytes,
+        memory_min_bytes: p.memory_min_bytes,
     }
 }
 

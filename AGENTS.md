@@ -4,7 +4,7 @@
 
 ## 项目概览
 
-- 名称：**保活卫士** / **vitalguard-rs**（不是 `io-guard`、`jingpandun`）
+- 名称：**vitalguard-rs**（不是 `io-guard`、`jingpandun`）
 - 目标：**在 CPU/内存资源充足的前提下**，监控块设备读/写饱和（低速盘与高速盘均可能发生），在后台 I/O 导致 **UI 与 SSH 卡顿**时用 cgroup v2 `io.max` 按上限与优先级自动限流，保障被保护进程流畅；保护 UI 关键进程（合成器、面板、输入法等）与远程接入/恢复通道（`sshd`、`systemd-logind` 等）及用户配置的程序；最终指标是交互可服务性（帧调度、输入延迟、窗口响应、SSH 会话响应）。
 - 语言：Rust（edition 2024）。当前已完成 **M0**（config、collector、classifier、`doctor`、`status --dry-run`、`daemon --dry-run`，只读无副作用）；M1（纯策略状态机）及后续按 `docs/roadmap.md` 推进。
 - 文档语言：中文；代码标识符、命令、日志字段：英文。
@@ -13,7 +13,6 @@
 
 | 项目 | 名称 |
 |---|---|
-| 中文名 | 保活卫士 |
 | 包名 / 二进制 | `vitalguard-rs` |
 | systemd 服务 | `vitalguard-rs.service` |
 | 配置文件 | `/etc/vitalguard-rs/config.toml` |

@@ -134,7 +134,7 @@
 
 | 日期 | 决策 | 说明 |
 |---|---|---|
-| 2026-12-27 | 中文名「保活卫士」，英文名 `vitalguard-rs` | 避免与已有 GitHub 组织/仓库/npm 包 `io-guard` 冲突；crates.io 当前可用 |
+| 2026-12-27 | 项目名 `vitalguard-rs` | 避免与已有 GitHub 组织/仓库/npm 包 `io-guard` 冲突；crates.io 当前可用 |
 | 2026-12-27 | 目标场景：磁盘写入飙升导致 UI 与 SSH 卡顿 | 以写路径为主；不包含磁盘空间耗尽处理 |
 | 2026-12-27 | 形态：自动守护进程 + CLI，Rust 实现 | 开源项目 |
 | 2026-12-27 | 核心执行机制：cgroup v2 `io.max` | 目标机器调度器为 `kyber`，`ionice`/`io.weight` 无效 |
@@ -150,7 +150,7 @@
 | 2026-12-28 | 目标与 B1 修正（A0 / B1 / B8）：CPU/内存充足前提下，读/写饱和均需治理，低速盘与高速盘均适用；默认限流读写双维度、`offender_metric = "total"`；M3 产出设备类别与负载预设 | 取代此前“默认只动态限流写维度”的 B1 旧决策；写路径仍因 dirty/writeback 特性作为重点观测方向 |
 | 2026-12-28 | 设备解析归一化为整盘设备（分区 → 父整盘） | VM 实测 `io.max` 写分区号返回 ENODEV；M0 `collector::disk` 已修复并测试 |
 | 2026-12-28 | 控制信号分层：`G`（全局 PSI）用于进入 Active；`P`（受保护 cgroup `io.pressure` 最大值，无受保护组回退 `G`）用于 Active/Releasing 的收紧/释放判断 | VM 实测 `io.max` 限流后，被限流任务自身 I/O 等待会抬高全局 PSI（4K 读延迟仍 2–7ms 时 full avg10 可达 56%）；不能让全局 PSI 在限流生效后驱动继续收紧 |
-| 2026-12-28 | 项目更名：**保活卫士 / vitalguard-rs**（文件夹 `vitalguard-rs`），范围扩展为“多资源保活 + I/O QoS” | 云主机实测 `make -j2` 编译 Redis 导致 CPU 打满、MemAvailable 143→20 MiB、page cache 抖动、SSH 约 2 分钟失联；仅 I/O 上限无法保活 |
+| 2026-12-28 | 项目定名：**vitalguard-rs**（文件夹 `vitalguard-rs`），范围扩展为“多资源保活 + I/O QoS” | 云主机实测 `make -j2` 编译 Redis 导致 CPU 打满、MemAvailable 143→20 MiB、page cache 抖动、SSH 约 2 分钟失联；仅 I/O 上限无法保活 |
 | 2026-12-28 | 新增**保活模式（Survival Guard）MVP**：`[survival]` 配置、`src/guard/survival.rs`、collector 扩展内存/CPU PSI 与 cgroup 资源；触发用 `MemAvailable` 余量/CPU PSI（不用会被自身限流抬高的全局 memory/IO PSI），保护关键 cgroup（`cpu.weight`、`memory.low`）并限制 offenders（`cpu.max`、动态 `memory.high`、可选 `io.max`）；write-ahead journal `/run/vitalguard-rs/survival-journal.json` + 释放/退出/启动恢复；释放后 rearm 冷却防振荡；无可限流对象不进入 | 测试云主机 实测：额外把测试服务加入 `protected_cgroups` 后，`make -j2` 期间 10/10 新建 SSH 探针成功（中位 2.36 s、最大 2.81 s；无保护对照失联约 2 分钟并触发 `sshd MaxStartups`）、受保护服务存活、guard 触发/释放与 cgroup 原值还原正常。示例配置默认保护 ssh/logind/dbus/journald，其他服务按需通过配置加入 |
 | 2026-12-28 | 多语言支持：新增 `src/i18n.rs`、`locales/{en,zh-CN}.toml`、CLI `--lang` 与 `[general].language`；按 `--lang` > 配置 > `LC_ALL` > `LC_MESSAGES` > `LANG` > `en` 检测并加载语言包；CLI about/help、`status` 人类可读标签、`doctor` 标签/检查项名/配置提示本地化；缺失语言/键回退英文 | 用户要求按系统语言加载对应语言包；`--json` 字段名与日志保持英文稳定 |
 | 2026-12-28 | 配置策略外置：代码中移除所有默认进程/受保护 cgroup 名单，改由 `config/*.toml` 提供；CLI 支持 `-c fileA fileB ...` 多文件合并（表递归、数组拼接 append、标量后者覆盖）；提供 `config/10-system.toml`、`20-desktop.toml`；`-c` 也支持目录（展开第一层 `*.toml`，非递归、按文件名升序、忽略非 toml、空目录报错），文件与目录可混合 | 用户要求“不要在代码中写默认进程”、支持多个配置文件并支持加载目录 |

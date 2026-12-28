@@ -1,4 +1,4 @@
-//! vitalguard-rs (保活卫士): Linux multi-resource keepalive + block I/O guard.
+//! vitalguard-rs: Linux multi-resource keepalive + block I/O guard.
 //!
 //! Implemented:
 //! - read-only collectors (PSI, procfs, cgroup resources, disk, vmstat, meminfo)

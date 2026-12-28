@@ -1,6 +1,6 @@
 # 项目介绍
 
-保活卫士（`vitalguard-rs`）是一个面向 Linux 的多资源保活与块设备 I/O 治理工具，以命令行程序 `vitalguard-rs` 和 systemd 服务 `vitalguard-rs.service` 的形式提供。它常驻后台，根据系统压力自动保护关键服务、限制重负载任务，并在压力解除后还原所有改动。
+`vitalguard-rs` 是一个面向 Linux 的多资源保活与块设备 I/O 治理工具，以命令行程序 `vitalguard-rs` 和 systemd 服务 `vitalguard-rs.service` 的形式提供。它常驻后台，根据系统压力自动保护关键服务、限制重负载任务，并在压力解除后还原所有改动。
 
 ## 1. 背景与目标
 

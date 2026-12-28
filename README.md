@@ -1,6 +1,6 @@
 # vitalguard-rs-gui
 
-`vitalguard-rs-gui` 是 [vitalguard-rs](https://github.com/STHUDY/vitalguard-rs) 的独立桌面 GUI 分支，使用 **Rust + Iced 0.14（tiny-skia 纯软件渲染，不依赖 OpenGL/Vulkan/EGL）** 构建，不依赖 WebKitGTK、Node.js 或前端构建链。
+`vitalguard-rs-gui` 是 [vitalguard-rs](https://github.com/STHUDY/vitalguard-rs) 的独立桌面 GUI 分支，使用 **Rust + Iced 0.14** 构建，不依赖 WebKitGTK、Node.js 或前端构建链。默认通过 Vulkan 使用 GPU 渲染以获得流畅滚动，Vulkan 不可用时自动回退到 tiny-skia 纯软件渲染。
 
 ## 与主程序的关系
 
@@ -31,7 +31,7 @@
 
 - Rust stable（edition 2024，需要 Rust 1.88+）
 - Linux 桌面环境（Wayland 或 X11；Iced 默认启用两者）
-- 无需 OpenGL/Vulkan/EGL；使用 tiny-skia 纯 CPU 渲染 + 系统窗口后端（Wayland/X11）
+- 推荐可用的 Vulkan 驱动（NVIDIA/AMD/Intel）；若 Vulkan 不可用会自动回退到 tiny-skia 纯 CPU 渲染，不需要 OpenGL/EGL
 
 ```bash
 cargo build --release
@@ -43,7 +43,7 @@ cargo build --release
 ./target/release/vitalguard-rs-gui
 ```
 
-> 相比之前的 Tauri/WebKitGTK 版本，Iced 为原生 Rust 窗口应用，不使用 WebKit 浏览器内核，也禁用了 wgpu/EGL 以避开无 GL 环境下的 `khronos-egl` panic。
+> 相比之前的 Tauri/WebKitGTK 版本，Iced 为原生 Rust 窗口应用，不使用 WebKit 浏览器内核。程序启动时会把 wgpu 后端限定为 Vulkan，避开 Wayland 无 EGL 环境下的 `khronos-egl` panic；Vulkan 初始化失败时由 Iced 自动回退到 tiny-skia 软件渲染。
 
 ## 许可
 

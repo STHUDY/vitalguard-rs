@@ -3017,6 +3017,16 @@ fn app_theme() -> Theme {
 }
 
 fn main() -> iced::Result {
+    // Prefer Vulkan for GPU rendering. Without this, wgpu initializes its GL
+    // backend on Wayland and panics inside khronos-egl when EGL is unavailable.
+    // If Vulkan has no usable adapter, Iced falls back to tiny-skia software rendering.
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        // SAFETY: executed at the start of main before any threads are spawned.
+        unsafe {
+            std::env::set_var("WGPU_BACKEND", "vulkan");
+        }
+    }
+
     let mut app = iced::application(App::new, App::update, App::view)
         .title("vitalguard-rs")
         .subscription(App::subscription)

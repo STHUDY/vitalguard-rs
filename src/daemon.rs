@@ -18,6 +18,7 @@ use crate::guard::survival::{
     SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
 };
 use crate::ipc::{IpcServer, IpcState};
+use crate::notify::{notify_engage, notify_release};
 use crate::telemetry::{
     AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HISTORY_SAMPLE_INTERVAL,
     HistoryRecord, IoLimitStatus, OffenderStatus, ProtectedLimitStatus, ProtectionStatus,
@@ -192,6 +193,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                             offender_paths.clone(),
                             None,
                         ));
+                        notify_engage(&cfg.notify, &step, classification.protected_cgroups.len());
                     } else if step.state == SurvivalState::Active
                         && !step.released
                         && last_active_targets
@@ -214,6 +216,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                             Vec::new(),
                             None,
                         ));
+                        notify_release(&cfg.notify);
                     }
                     last_active_targets = if step.state == SurvivalState::Active {
                         Some(offender_paths)

@@ -319,6 +319,7 @@ pkgdesc="$DESC"
 arch=('$ARCH_ARCH')
 license=('Apache-2.0')
 depends=('glibc' 'gcc-libs')
+optdepends=('libnotify: desktop notifications via notify-send')
 backup=('etc/vitalguard-rs/10-system.toml' 'etc/vitalguard-rs/20-desktop.toml')
 install='vitalguard-rs.install'
 options=('strip' '!debug')
@@ -380,6 +381,7 @@ Architecture: ${DEB_ARCH}
 Maintainer: ${MAINTAINER}
 Installed-Size: ${installed_size}
 Depends: libc6, libgcc-s1 | libgcc1
+Recommends: libnotify-bin
 Description: ${DESC}
  vitalguard-rs protects critical services (SSH, login, desktop) and
  throttles heavy cgroups using cgroup v2, PSI, MemAvailable and CPU
@@ -490,6 +492,7 @@ Release: ${RELEASE}
 Summary: ${DESC}
 License: Apache-2.0
 BuildArch: ${RPM_ARCH}
+Recommends: libnotify
 %global debug_package %{nil}
 %global _build_id_links none
 

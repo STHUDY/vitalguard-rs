@@ -26,7 +26,9 @@ pub const BUILTIN_CLASSES: [(&str, u16); 4] = [
     ("bulk", 3),
 ];
 
+mod notify;
 mod survival;
+pub use notify::NotifyConfig;
 pub use survival::SurvivalConfig;
 
 /// A rate/IOPS limit value: a non-negative integer or `"max"` (unlimited).
@@ -116,6 +118,8 @@ pub struct Config {
     pub experimental: ExperimentalConfig,
     /// Multi-resource keepalive ("survival guard") for critical services.
     pub survival: SurvivalConfig,
+    /// Desktop/user notification settings.
+    pub notify: NotifyConfig,
 }
 
 impl Config {
@@ -276,6 +280,23 @@ impl Config {
         self.validate_policy()?;
         self.validate_limits()?;
         self.validate_survival()?;
+        self.validate_notify()?;
+        Ok(())
+    }
+
+    fn validate_notify(&self) -> Result<(), String> {
+        let user = self.notify.user.trim();
+        if !user.is_empty()
+            && (user.starts_with('-')
+                || !user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        {
+            return Err(format!(
+                "notify.user must be empty or a valid username, got `{}`",
+                self.notify.user
+            ));
+        }
         Ok(())
     }
 
@@ -1247,6 +1268,19 @@ write_bps = 10000000
             cfg.limits.devices["253:0"].write_bps,
             Some(LimitValue::Limited(10_000_000))
         );
+    }
+
+    #[test]
+    fn notify_config_defaults_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.notify.enabled);
+        assert!(cfg.notify.desktop);
+        assert!(cfg.notify.on_engage);
+        assert!(cfg.notify.on_release);
+        assert_eq!(cfg.notify.user, "");
+        assert!(parse_cfg("[notify]\nenabled = false\nuser = \"sthudy\"\n").is_ok());
+        assert!(parse_cfg("[notify]\nuser = \"-bad\"\n").is_err());
+        assert!(parse_cfg("[notify]\nuser = \"bad user\"\n").is_err());
     }
 
     #[test]

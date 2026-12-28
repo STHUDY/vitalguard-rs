@@ -6,12 +6,13 @@
 
 - 本包是独立项目，**依赖 `vitalguard-rs` 主程序包**提供后台守护进程与遥测数据。
 - GUI 以普通用户只读方式运行，不需要 root 权限。
-- 数据来源：
-  - `/run/vitalguard-rs/status.json`：当前运行状态、保活状态、已施加限制（由 `vitalguard-rs` daemon 写入）；
-  - `/var/lib/vitalguard-rs/history.jsonl`：历史事件与周期采样（由 `vitalguard-rs` daemon 追加）。
-- 可通过环境变量覆盖路径用于开发调试：
-  - `VITALGUARD_STATE_DIR`（默认 `/run/vitalguard-rs`）
-  - `VITALGUARD_HISTORY_PATH`（默认 `/var/lib/vitalguard-rs/history.jsonl`）
+- 通讯方式：通过 Unix domain stream socket（默认 `/run/vitalguard-rs.sock`）发送 JSON Lines 只读请求：
+  - `{"cmd":"status"}`：当前运行状态、保活状态、已施加限制；
+  - `{"cmd":"history","limit":8000}`：历史事件与周期采样（由守护进程保存在内存环形缓冲区）；
+  - `{"cmd":"ping"}`：协议/版本探测。
+- 不通过只读共享文件通讯；daemon 在内存中维护当前状态与最近 20000 条历史记录，通过 socket 提供服务。
+- 可通过环境变量覆盖 socket 路径用于开发调试：
+  - `VITALGUARD_SOCKET`（默认 `/run/vitalguard-rs.sock`）
 
 ## 功能
 

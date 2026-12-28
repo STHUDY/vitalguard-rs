@@ -16,8 +16,7 @@ export interface DaemonStatus {
   started_at_unix_ms: number;
   dry_run: boolean;
   interval_ms: number;
-  state_dir: string;
-  history_path: string;
+  socket: string;
   config_files: string[];
 }
 

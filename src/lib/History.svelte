@@ -12,7 +12,7 @@
 
   export let history: HistoryRecord[];
   export let now: number;
-  export let historyPath: string;
+  export let socketPath: string;
   export let status: RuntimeStatus | null;
 
   type Range = { label: string; ms: number | null };
@@ -265,7 +265,7 @@
       守护进程会每 10 秒记录一次压力采样，并在启动、进入保活、退出保活、限制对象变化时写入事件。
       请确认服务已运行且历史目录可写。
     </p>
-    <p style="margin-top: 14px; font-size: 11.5px; color: #6e819f">历史文件：{historyPath}</p>
+    <p style="margin-top: 14px; font-size: 11.5px; color: #6e819f">IPC Socket：{socketPath}</p>
   </div>
 {:else}
   <div class="stack">

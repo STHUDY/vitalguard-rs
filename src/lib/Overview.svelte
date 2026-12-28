@@ -16,7 +16,6 @@
   export let online: boolean;
   export let now: number;
   export let statusPath: string;
-  export let historyPath: string;
 
   $: active = status?.survival.state === "active";
   $: memTotal = status?.system.mem_total_kb ?? 0;
@@ -50,13 +49,13 @@
     </div>
     <h2>还没有收到守护进程的遥测数据</h2>
     <p>
-      请确认 <code>vitalguard-rs.service</code> 正在运行。GUI 读取守护进程每 tick 写出的只读状态文件，不需要 root 权限。
+      请确认 <code>vitalguard-rs.service</code> 正在运行。GUI 通过 Unix socket 只读查询守护进程状态，不需要 root 权限。
     </p>
     <p style="margin-top: 10px">
       <code>sudo systemctl start vitalguard-rs</code>
     </p>
     <p style="margin-top: 14px; font-size: 11.5px; color: #6e819f">
-      状态文件：{statusPath}<br />历史文件：{historyPath}
+      IPC Socket：{statusPath}
     </p>
   </div>
 {:else}

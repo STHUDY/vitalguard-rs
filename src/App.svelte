@@ -70,8 +70,7 @@
   $: state = status?.survival.state ?? "idle";
   $: active = state === "active";
   $: apiError = statusEnvelope?.error || historyEnvelope?.error || "";
-  $: statusPath = statusEnvelope?.path || "/run/vitalguard-rs/status.json";
-  $: historyPath = historyEnvelope?.path || "/var/lib/vitalguard-rs/history.jsonl";
+  $: statusPath = statusEnvelope?.path || "/run/vitalguard-rs.sock";
 
   const tabs: { id: Tab; label: string; hint: string }[] = [
     { id: "overview", label: "总览", hint: "保活状态与系统压力" },
@@ -199,17 +198,17 @@
 
       <main class="content">
         {#if tab === "overview"}
-          <Overview {status} {events} {online} {now} {statusPath} {historyPath} />
+          <Overview {status} {events} {online} {now} {statusPath} />
         {:else if tab === "limits"}
           <Limits {status} {online} />
         {:else}
-          <History {history} {now} {historyPath} {status} />
+          <History {history} {now} socketPath={statusPath} {status} />
         {/if}
       </main>
     {/if}
 
     <footer class="statusbar">
-      <span class="mono">状态文件: {statusPath}</span>
+      <span class="mono">IPC Socket: {statusPath}</span>
       {#if status}
         <span class="sep">·</span>
         <span>PID {status.daemon.pid}</span>

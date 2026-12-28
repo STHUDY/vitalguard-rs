@@ -9,7 +9,7 @@ export async function fetchStatus(): Promise<StatusEnvelope> {
     return payload;
   } catch (e) {
     return {
-      path: "/run/vitalguard-rs/status.json",
+      path: "/run/vitalguard-rs.sock",
       exists: false,
       data: null,
       error: `无法调用后端: ${String(e)}`,
@@ -28,7 +28,7 @@ export async function fetchHistory(limit = 8000): Promise<HistoryEnvelope> {
     return payload;
   } catch (e) {
     return {
-      path: "/var/lib/vitalguard-rs/history.jsonl",
+      path: "/run/vitalguard-rs.sock",
       exists: false,
       records: [],
       error: `无法调用后端: ${String(e)}`,

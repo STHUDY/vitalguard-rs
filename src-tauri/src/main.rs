@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Serialize)]
 struct StatusPayload {
@@ -23,101 +25,92 @@ struct HistoryPayload {
     error: Option<String>,
 }
 
-fn state_dir() -> PathBuf {
-    env::var_os("VITALGUARD_STATE_DIR")
+fn socket_path() -> PathBuf {
+    env::var_os("VITALGUARD_SOCKET")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/vitalguard-rs"))
+        .unwrap_or_else(|| PathBuf::from("/run/vitalguard-rs.sock"))
 }
 
-fn history_path() -> PathBuf {
-    env::var_os("VITALGUARD_HISTORY_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/vitalguard-rs/history.jsonl"))
+/// Send one JSON Lines request to the daemon's read-only IPC socket.
+fn ipc_call(request: Value) -> Result<Value, String> {
+    let path = socket_path();
+    let mut stream = UnixStream::connect(&path)
+        .map_err(|e| format!("failed to connect to {}: {e}", path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let mut line = serde_json::to_string(&request)
+        .map_err(|e| format!("failed to serialize IPC request: {e}"))?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("failed to send IPC request: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut response_line = String::new();
+    reader
+        .read_line(&mut response_line)
+        .map_err(|e| format!("failed to read IPC response: {e}"))?;
+    if response_line.trim().is_empty() {
+        return Err("daemon closed the IPC connection without a response".to_string());
+    }
+
+    let response: Value = serde_json::from_str(response_line.trim())
+        .map_err(|e| format!("invalid IPC response JSON: {e}"))?;
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        let message = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown IPC error");
+        return Err(message.to_string());
+    }
+    Ok(response.get("data").cloned().unwrap_or(Value::Null))
 }
 
 #[tauri::command]
 fn get_status() -> StatusPayload {
-    let path = state_dir().join("status.json");
+    let path = socket_path();
     let path_string = path.display().to_string();
-    if !path.exists() {
-        return StatusPayload {
+    match ipc_call(json!({ "cmd": "status" })) {
+        Ok(data) => StatusPayload {
             path: path_string,
-            exists: false,
-            data: None,
+            exists: true,
+            data: Some(data),
             error: None,
-        };
-    }
-    match fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(data) => StatusPayload {
-                path: path_string,
-                exists: true,
-                data: Some(data),
-                error: None,
-            },
-            Err(e) => StatusPayload {
-                path: path_string,
-                exists: true,
-                data: None,
-                error: Some(format!("invalid status JSON: {e}")),
-            },
         },
         Err(e) => StatusPayload {
             path: path_string,
-            exists: true,
+            exists: path.exists(),
             data: None,
-            error: Some(format!("failed to read status file: {e}")),
+            error: if path.exists() { Some(e) } else { None },
         },
     }
-}
-
-fn read_history_file(path: &Path, records: &mut Vec<Value>) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            records.push(value);
-        }
-    }
-    Ok(())
 }
 
 #[tauri::command]
 fn get_history(limit: Option<usize>) -> HistoryPayload {
-    let path = history_path();
+    let path = socket_path();
     let path_string = path.display().to_string();
-    let mut records: Vec<Value> = Vec::new();
-    let rotated = path.with_extension("jsonl.1");
-    let mut errors: Vec<String> = Vec::new();
-
-    if let Err(e) = read_history_file(&rotated, &mut records) {
-        errors.push(e);
-    }
-    if let Err(e) = read_history_file(&path, &mut records) {
-        errors.push(e);
-    }
-
-    let limit = limit.unwrap_or(20_000).max(1);
-    if records.len() > limit {
-        records = records.split_off(records.len() - limit);
-    }
-
-    let exists = path.exists() || rotated.exists();
-    HistoryPayload {
-        path: path_string,
-        exists,
-        records,
-        error: if errors.is_empty() {
-            None
-        } else {
-            Some(errors.join("; "))
+    let limit = limit.unwrap_or(8000).clamp(1, 20_000);
+    match ipc_call(json!({ "cmd": "history", "limit": limit })) {
+        Ok(Value::Array(records)) => HistoryPayload {
+            path: path_string,
+            exists: true,
+            records,
+            error: None,
+        },
+        Ok(_) => HistoryPayload {
+            path: path_string,
+            exists: true,
+            records: Vec::new(),
+            error: Some("daemon returned an unexpected history payload".to_string()),
+        },
+        Err(e) => HistoryPayload {
+            path: path_string,
+            exists: path.exists(),
+            records: Vec::new(),
+            error: if path.exists() { Some(e) } else { None },
         },
     }
 }

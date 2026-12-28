@@ -346,6 +346,14 @@ full avg10=0.05 avg60=0.06 avg300=1.48 total=33228883
   - `io.max`（`apply_io_limits=true` 默认）：`rbps=50 MiB/s, wbps=20 MiB/s, riops=2000, wiops=1000`，保留其他设备行；无法启用 `io` 控制器时跳过并记录 debug 日志。
 - 所有被修改文件（`cpu.weight`、`memory.low`、`cpu.max`、`memory.high`、`memory.max`、`io.max`）与祖先 `cgroup.subtree_control` 原值均先写入 `/run/vitalguard-rs/survival-journal.json`（write-ahead，原子 rename）；释放、进程退出、下次启动 `recover()` 时还原。禁用控制器可能瞬时 `EBUSY`，释放时短重试，未完成的条目保留在 journal 并在后续 tick/退出/下次启动继续重试。
 
+**高压持续期的聚合预算与目标稳定性（v0.2.1 增强）**
+
+- **聚合预算（AIMD）**：内存压力下优先锁定 systemd 用户应用聚合 slice（如 `/user.slice/user-1000.slice/user@1000.service/app.slice`），对其设置 `memory.high` 和 `memory.swap.max`（`max(256MiB, MemTotal × aggregate_swap_cap_ratio)`，默认 0.15）；不再只依赖 3 个叶子 cgroup。预算初始为当前 app.slice 用量减去余量缺口（至少削减 5%）；只要压力持续（含迟滞死区），每 2s 将预算乘性收紧 15%（最低为 `max(256MiB, 10% MemTotal)`）。这覆盖 Steam 客户端与游戏 scope、Firefox、Lutris、Chromium、VSCode 等所有桌面应用，避免 Top-K 漏选和 swap 被单个应用耗尽。
+- **叶子公平分配**：聚合预算按 offender 当前 `memory.current` 比例 water-filling 分配给受管叶子 cgroup 的 `memory.high`；叶子上限只负责公平性，聚合层负责全局安全。
+- **内存优先排序**：内存触发时，offender 先按 `memory.current` 降序排序，再按综合 CPU/IO/内存分数；`memory_trigger_ratio` 默认由 0.20 调整为 0.05（32 GiB 桌面上约 1.6 GiB 即可入选，避免 3.6 GiB 级 Steam 客户端被 6.4 GiB 门槛排除）。CPU 触发时仍按综合评分排序。
+- **目标集合稳定**：offender 集合变化按集合（忽略顺序）比较，并设置 5 秒最小持有时间（旧 cgroup 全部仍存在时），避免 1 秒级 `targets_changed` 抖动；`AppliedSignature` 对 protection/offender/budget 排序后比较，顺序变化不再触发重复写入。
+- 退出阶段仍保留迟滞 + 漏桶 calm + 分级释放：stage 1 仅撤销叶子 offender 上限（保留聚合预算与保护），stage 2 撤销保护性上限，最后才恢复聚合预算与保护值并进入 Idle。
+
 **remote 编译压测结果（测试云主机，2 vCPU / 700 MiB，`make -j2`，额外受保护服务列入 protected）**
 
 - 空载 MemAvailable ≈128–153 MiB；编译开始后约 7 s `MemAvailable` 跌破 128 MiB → 保活触发：

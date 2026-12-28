@@ -34,6 +34,13 @@ pub struct SurvivalConfig {
     /// (`cpu_pressure_high` / fallback `mem_pressure_high`). Default 0.75 makes
     /// the guard release only after pressure falls clearly below the trigger.
     pub release_pressure_ratio: f64,
+    /// Enable the hierarchical aggregate budget on systemd `app.slice` (all
+    /// user applications share one AIMD-controlled memory.high/swap.max
+    /// envelope, in addition to stable per-cgroup caps).
+    pub enable_aggregate_budget: bool,
+    /// Aggregate swap.max cap as a fraction of MemTotal (clamped to
+    /// available swap and a 256 MiB floor) when aggregate budgets are active.
+    pub aggregate_swap_cap_ratio: f64,
     pub protected_cgroups: Vec<String>,
     pub exclude_cgroups: Vec<String>,
     pub reserve_cpus: f64,
@@ -87,13 +94,17 @@ impl Default for SurvivalConfig {
             rearm_secs: 10,
             release_mem_margin_ratio: 0.015,
             release_pressure_ratio: 0.75,
+            enable_aggregate_budget: true,
+            aggregate_swap_cap_ratio: 0.15,
             // 不在代码中写死任何默认进程/cgroup 名单；由配置文件（config/*.toml）提供。
             protected_cgroups: Vec::new(),
             exclude_cgroups: Vec::new(),
             reserve_cpus: 1.0,
             max_offenders: 3,
             offender_min_memory_bytes: 16 * MIB,
-            memory_trigger_ratio: 0.20,
+            // 5% of MemTotal: on a 32 GiB desktop this lets ~1.6 GiB memory
+            // hogs qualify under memory pressure (20% = 6.4 GiB was far too high).
+            memory_trigger_ratio: 0.05,
             offender_min_cpu_pct: 25.0,
             offender_min_io_bps: 10 * MIB,
             offender_memory_ratio: 0.35,

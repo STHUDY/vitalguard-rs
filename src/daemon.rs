@@ -328,11 +328,15 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
 
                         if !opts.dry_run {
                             let now_unix = now_unix_ms();
-                            let offender_paths: Vec<String> = step
+                            let mut offender_paths: Vec<String> = step
                                 .offenders
                                 .iter()
                                 .map(|o| o.cgroup.as_str().to_string())
                                 .collect();
+                            // Compare target sets order-insensitively so score
+                            // ties/swaps do not emit spurious targets_changed.
+                            offender_paths.sort();
+                            offender_paths.dedup();
                             if step.newly_engaged {
                                 ipc_state.push_history(HistoryRecord::event(
                                     "engaged",

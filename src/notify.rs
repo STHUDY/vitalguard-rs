@@ -443,6 +443,7 @@ mod tests {
                 .map(|name| (*name).to_string())
                 .collect(),
             process_count,
+            memory_current_bytes: 0,
         }
     }
 

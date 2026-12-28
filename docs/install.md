@@ -8,9 +8,9 @@
 
 | 格式 | 文件示例 | 适用系统 | 安装方式 |
 |---|---|---|---|
-| Arch / pacman | `vitalguard-rs-0.2.1-4-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
-| Debian / apt | `vitalguard-rs_0.2.1-4_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
-| RPM / yum / dnf | `vitalguard-rs-0.2.1-4.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
+| Arch / pacman | `vitalguard-rs-0.2.1-5-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
+| Debian / apt | `vitalguard-rs_0.2.1-5_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
+| RPM / yum / dnf | `vitalguard-rs-0.2.1-5.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
 | 普通二进制 | `vitalguard-rs-0.2.1-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
 | GUI（Arch / pacman） | `vitalguard-rs-gui-0.2.1-4-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>`，依赖 `vitalguard-rs` |
 | GUI（Debian / apt） | `vitalguard-rs-gui_0.2.1-4_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>`，依赖 `vitalguard-rs` |

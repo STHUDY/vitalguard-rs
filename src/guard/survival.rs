@@ -66,6 +66,18 @@ pub struct OffenderSpec {
     pub process_names: Vec<String>,
     /// Total number of matched processes in this cgroup.
     pub process_count: usize,
+    /// Last observed memory.current for this cgroup (used for fair budget shares).
+    pub memory_current_bytes: u64,
+}
+
+/// Aggregate cgroup budget (e.g. systemd `app.slice`): one memory envelope for
+/// all user applications, adjusted by the controller while pressure persists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CgroupBudgetSpec {
+    pub cgroup: CgroupPath,
+    pub memory_high_bytes: Option<u64>,
+    pub memory_max_bytes: Option<u64>,
+    pub memory_swap_max_bytes: Option<u64>,
 }
 
 impl fmt::Display for OffenderSpec {
@@ -119,6 +131,8 @@ pub struct SurvivalStep {
     /// Extreme-consumption protected cgroups that receive hard ceilings.
     pub protected_limits: Vec<ProtectedLimitSpec>,
     pub offenders: Vec<OffenderSpec>,
+    /// Hierarchical aggregate budgets (for example systemd `app.slice`).
+    pub budgets: Vec<CgroupBudgetSpec>,
     /// 0 = full Active limits, 1 = offender caps released, 2 = only
     /// protections still applied. Non-zero means the guard is progressively
     /// relaxing limits after pressure cleared (release hysteresis + staged exit).
@@ -130,6 +144,15 @@ pub struct SurvivalStep {
 const MAX_FLAP_BACKOFF: u32 = 2;
 /// Minimum window used to detect flapping between release and re-engage.
 const FLAP_WINDOW_MIN_SECS: u64 = 60;
+/// Minimum time an offender set is kept before membership may churn again.
+const OFFENDER_MIN_HOLD: Duration = Duration::from_secs(5);
+/// Aggregate budget controller: multiplicative decrease every interval while
+/// pressure is not calm (AIMD-style attack; release is handled by hysteresis).
+const BUDGET_ADJUST_INTERVAL: Duration = Duration::from_secs(2);
+const BUDGET_DECREASE_FACTOR: f64 = 0.85;
+const BUDGET_FLOOR_MIN_BYTES: u64 = 256 * 1024 * 1024;
+const BUDGET_FLOOR_RATIO: f64 = 0.10;
+const BUDGET_SWAP_MIN_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Pure survival-guard state machine (testable without cgroupfs).
 pub struct SurvivalPolicy {
@@ -150,6 +173,11 @@ pub struct SurvivalPolicy {
     stage_calm: u32,
     /// Number of recent release -> re-engage flaps (exponential backoff).
     flap_count: u32,
+    /// Aggregate slice budgets active for this Active period.
+    budgets: Vec<CgroupBudgetSpec>,
+    last_budget_adjust: Option<Instant>,
+    /// Time when the current offender set was established (debounce churn).
+    last_offender_change: Option<Instant>,
 }
 
 impl SurvivalPolicy {
@@ -166,6 +194,9 @@ impl SurvivalPolicy {
             recovery_stage: 0,
             stage_calm: 0,
             flap_count: 0,
+            budgets: Vec::new(),
+            last_budget_adjust: None,
+            last_offender_change: None,
         }
     }
 
@@ -285,6 +316,9 @@ impl SurvivalPolicy {
                         self.low_count = 0;
                         self.recovery_stage = 0;
                         self.stage_calm = 0;
+                        self.last_offender_change = Some(now);
+                        self.budgets.clear();
+                        self.last_budget_adjust = None;
                         self.protection = build_protection(cfg, extra_protected);
                         self.protected_limits = select_protected_limits(
                             snapshot,
@@ -294,6 +328,10 @@ impl SurvivalPolicy {
                             extra_protected,
                         );
                         self.offenders = offenders;
+                        if cfg.enable_aggregate_budget {
+                            self.ensure_budgets(snapshot, cfg, memory_pressure, now);
+                            self.apply_budget_shares(cfg);
+                        }
                         Self::step_result(self, true, false, reasons)
                     } else {
                         Self::step_result(self, false, false, reasons)
@@ -310,7 +348,8 @@ impl SurvivalPolicy {
                     self.recovery_stage = 0;
                     self.stage_calm = 0;
                     // Re-evaluate targets while pressure persists so a new heavy
-                    // cgroup replaces an old offender that has gone idle.
+                    // cgroup replaces an old offender that has gone idle, but
+                    // debounce membership changes to avoid thrashing the cohort.
                     self.protection = build_protection(cfg, extra_protected);
                     self.protected_limits = select_protected_limits(
                         snapshot,
@@ -319,8 +358,29 @@ impl SurvivalPolicy {
                         memory_pressure,
                         extra_protected,
                     );
-                    self.offenders =
+                    let new_offenders =
                         select_offenders(snapshot, cfg, cores, memory_pressure, extra_protected);
+                    let changed =
+                        sorted_cgroup_names(&self.offenders) != sorted_cgroup_names(&new_offenders);
+                    let old_present = self
+                        .offenders
+                        .iter()
+                        .all(|o| snapshot.cgroups.iter().any(|cg| cg.path == o.cgroup));
+                    let hold_elapsed = self
+                        .last_offender_change
+                        .map(|t| now.saturating_duration_since(t) >= OFFENDER_MIN_HOLD)
+                        .unwrap_or(true);
+                    if changed && (self.offenders.is_empty() || hold_elapsed || !old_present) {
+                        self.offenders = new_offenders;
+                        self.last_offender_change = Some(now);
+                    } else if !changed {
+                        self.offenders = new_offenders;
+                    }
+                    if cfg.enable_aggregate_budget {
+                        self.ensure_budgets(snapshot, cfg, memory_pressure, now);
+                        self.tighten_budgets(snapshot, cfg, now);
+                        self.apply_budget_shares(cfg);
+                    }
                     return Self::step_result(self, false, false, reasons);
                 }
 
@@ -331,6 +391,11 @@ impl SurvivalPolicy {
                     self.high_count = 0;
                     self.low_count = self.low_count.saturating_sub(1);
                     self.stage_calm = self.stage_calm.saturating_sub(1);
+                    if cfg.enable_aggregate_budget {
+                        self.ensure_budgets(snapshot, cfg, false, now);
+                        self.tighten_budgets(snapshot, cfg, now);
+                        self.apply_budget_shares(cfg);
+                    }
                     return Self::step_result(self, false, false, Vec::new());
                 }
 
@@ -361,6 +426,9 @@ impl SurvivalPolicy {
                             self.protection.clear();
                             self.protected_limits.clear();
                             self.offenders.clear();
+                            self.budgets.clear();
+                            self.last_budget_adjust = None;
+                            self.last_offender_change = None;
                             self.active_since = None;
                             self.last_release = Some(now);
                             self.low_count = 0;
@@ -376,12 +444,162 @@ impl SurvivalPolicy {
         }
     }
 
+    fn ensure_budgets(
+        &mut self,
+        snapshot: &Snapshot,
+        cfg: &SurvivalConfig,
+        memory_pressure: bool,
+        now: Instant,
+    ) {
+        if !cfg.enable_aggregate_budget {
+            return;
+        }
+        let total_bytes = snapshot
+            .memory
+            .map(|m| m.total_kb.saturating_mul(1024))
+            .unwrap_or(0);
+        if total_bytes == 0 {
+            return;
+        }
+        let floor = ((total_bytes as f64 * BUDGET_FLOOR_RATIO) as u64).max(BUDGET_FLOOR_MIN_BYTES);
+        let swap_budget = snapshot.memory.and_then(|m| {
+            let swap_total = m.swap_total_kb.saturating_mul(1024);
+            if swap_total == 0 {
+                None
+            } else {
+                Some(
+                    ((total_bytes as f64 * cfg.aggregate_swap_cap_ratio) as u64)
+                        .max(BUDGET_SWAP_MIN_BYTES)
+                        .min(swap_total),
+                )
+            }
+        });
+        let mut groups: Vec<CgroupPath> = self
+            .offenders
+            .iter()
+            .filter(|_| memory_pressure || !self.budgets.is_empty())
+            .filter_map(|o| aggregate_budget_group(&o.cgroup))
+            .collect();
+        groups.sort();
+        groups.dedup();
+        for group in groups {
+            if self.budgets.iter().any(|b| b.cgroup == group) {
+                continue;
+            }
+            let group_mem: u64 = snapshot
+                .cgroups
+                .iter()
+                .filter(|cg| cg.path.is_same_or_descendant_of(&group))
+                .filter_map(|cg| cg.memory_current)
+                .fold(0u64, u64::saturating_add);
+            if group_mem == 0 {
+                continue;
+            }
+            let target_avail = snapshot
+                .memory
+                .map(|m| release_memory_limit_bytes(m.total_kb, cfg))
+                .unwrap_or(0);
+            let available = snapshot
+                .memory
+                .map(|m| m.available_kb.saturating_mul(1024))
+                .unwrap_or(0);
+            let deficit = target_avail.saturating_sub(available);
+            let cut = deficit.max(group_mem / 20);
+            let initial = group_mem.saturating_sub(cut).max(floor);
+            self.budgets.push(CgroupBudgetSpec {
+                cgroup: group,
+                memory_high_bytes: Some(initial),
+                memory_max_bytes: None,
+                memory_swap_max_bytes: swap_budget,
+            });
+        }
+        if self.last_budget_adjust.is_none() && !self.budgets.is_empty() {
+            self.last_budget_adjust = Some(now);
+        }
+    }
+
+    fn tighten_budgets(&mut self, snapshot: &Snapshot, cfg: &SurvivalConfig, now: Instant) {
+        if !cfg.enable_aggregate_budget || self.budgets.is_empty() {
+            return;
+        }
+        let due = self
+            .last_budget_adjust
+            .map(|t| now.saturating_duration_since(t) >= BUDGET_ADJUST_INTERVAL)
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        let total_bytes = snapshot
+            .memory
+            .map(|m| m.total_kb.saturating_mul(1024))
+            .unwrap_or(0);
+        let floor = ((total_bytes as f64 * BUDGET_FLOOR_RATIO) as u64).max(BUDGET_FLOOR_MIN_BYTES);
+        let mut changed = false;
+        for budget in &mut self.budgets {
+            if let Some(high) = budget.memory_high_bytes {
+                let reduced = ((high as f64 * BUDGET_DECREASE_FACTOR) as u64)
+                    .max(floor)
+                    .min(high.saturating_sub(1));
+                if reduced < high {
+                    budget.memory_high_bytes = Some(reduced);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.last_budget_adjust = Some(now);
+        }
+    }
+
+    fn apply_budget_shares(&mut self, cfg: &SurvivalConfig) {
+        for budget in &self.budgets {
+            let Some(budget_bytes) = budget.memory_high_bytes else {
+                continue;
+            };
+            let members: Vec<usize> = self
+                .offenders
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| aggregate_budget_group(&o.cgroup).as_ref() == Some(&budget.cgroup))
+                .map(|(i, _)| i)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let sum_current: u64 = members
+                .iter()
+                .map(|&i| self.offenders[i].memory_current_bytes)
+                .fold(0u64, u64::saturating_add);
+            let leaf_floor = (64 * 1024 * 1024).min(budget_bytes / members.len().max(1) as u64);
+            for &idx in &members {
+                let share = if sum_current > 0 {
+                    let current = self.offenders[idx].memory_current_bytes;
+                    ((budget_bytes as u128 * current as u128) / sum_current as u128) as u64
+                } else {
+                    budget_bytes / members.len() as u64
+                };
+                let high = share.max(leaf_floor).min(budget_bytes).max(1);
+                self.offenders[idx].memory_high_bytes = high;
+                self.offenders[idx].memory_max_bytes = if cfg.enable_memory_max {
+                    Some((high as f64 * cfg.memory_max_ratio) as u64)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
     fn step_result(
         policy: &SurvivalPolicy,
         newly_engaged: bool,
         released: bool,
         reasons: Vec<String>,
     ) -> SurvivalStep {
+        let budgets = if policy.state == SurvivalState::Idle {
+            Vec::new()
+        } else {
+            policy.budgets.clone()
+        };
         let (protection, protected_limits, offenders) = if policy.state == SurvivalState::Idle {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -407,6 +625,7 @@ impl SurvivalPolicy {
             protection,
             protected_limits,
             offenders,
+            budgets,
             recovery_stage: policy.recovery_stage,
         }
     }
@@ -422,6 +641,29 @@ fn memory_available_limit_bytes(total_kb: u64, cfg: &SurvivalConfig) -> u64 {
     let total_bytes = total_kb.saturating_mul(1024);
     let ratio_min = (total_bytes as f64 * cfg.mem_available_min_ratio) as u64;
     cfg.mem_available_min_bytes.max(ratio_min)
+}
+
+/// Return the systemd user-application aggregate slice (`.../app.slice`) that
+/// contains `path`, if any. This lets the controller cap all user applications
+/// with one hierarchical memory budget instead of only a Top-K leaf list.
+fn aggregate_budget_group(path: &CgroupPath) -> Option<CgroupPath> {
+    let parts: Vec<&str> = path
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let idx = parts.iter().rposition(|part| *part == "app.slice")?;
+    Some(CgroupPath::new(format!("/{}", parts[..=idx].join("/"))))
+}
+
+fn sorted_cgroup_names(offenders: &[OffenderSpec]) -> Vec<String> {
+    let mut names: Vec<String> = offenders
+        .iter()
+        .map(|o| o.cgroup.as_str().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Extra free-memory headroom above the engage threshold required for an
@@ -737,7 +979,7 @@ fn select_offenders(
         .offender_min_memory_bytes
         .max((total_mem as f64 * cfg.memory_trigger_ratio) as u64);
 
-    let mut candidates: Vec<(f64, &crate::core::model::CgroupSample)> = Vec::new();
+    let mut candidates: Vec<(f64, u64, &crate::core::model::CgroupSample)> = Vec::new();
     for cg in &snapshot.cgroups {
         let path = &cg.path;
         if path.as_str() == "/" {
@@ -762,13 +1004,28 @@ fn select_offenders(
             continue;
         }
         let score = cpu / 100.0 + io_bps / (50.0 * MIB) + mem_bytes / (256.0 * MIB);
-        candidates.push((score, cg));
+        candidates.push((score, cg.memory_current.unwrap_or(0), cg));
     }
 
     candidates.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.1.path.cmp(&b.1.path))
+        // Under memory pressure rank by actual memory footprint first so
+        // memory-heavy but low-CPU/IO cgroups (e.g. browser/Steam services)
+        // are not crowded out by the Top-K cutoff. CPU pressure keeps the
+        // combined CPU/IO/memory score as primary key.
+        let primary = if memory_triggered {
+            b.1.cmp(&a.1)
+        } else {
+            b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+        };
+        primary
+            .then_with(|| {
+                if memory_triggered {
+                    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+                } else {
+                    b.1.cmp(&a.1)
+                }
+            })
+            .then_with(|| a.2.path.cmp(&b.2.path))
     });
     candidates.truncate(cfg.max_offenders.max(1));
     let count = candidates.len();
@@ -794,7 +1051,7 @@ fn select_offenders(
         .unwrap_or(0);
     let current_mems: Vec<u64> = candidates
         .iter()
-        .map(|(_, cg)| cg.memory_current.unwrap_or(0))
+        .map(|(_, _, cg)| cg.memory_current.unwrap_or(0))
         .collect();
     let sum_current: u64 = current_mems.iter().copied().fold(0u64, u64::saturating_add);
     let floor_total = cfg.offender_memory_min_bytes.saturating_mul(count as u64);
@@ -831,7 +1088,7 @@ fn select_offenders(
     candidates
         .into_iter()
         .zip(per_offender_caps)
-        .map(|((_, cg), memory_high)| {
+        .map(|((_, _, cg), memory_high)| {
             let memory_max = if cfg.enable_memory_max {
                 Some((memory_high as f64 * cfg.memory_max_ratio) as u64)
             } else {
@@ -847,6 +1104,7 @@ fn select_offenders(
                 io: io.clone(),
                 process_names,
                 process_count,
+                memory_current_bytes: cg.memory_current.unwrap_or(0),
             }
         })
         .collect()
@@ -920,6 +1178,7 @@ pub struct SurvivalActuator {
 /// Limit-relevant subset of an Active `SurvivalStep` (ignores process names in
 /// offender metadata so notification-only changes do not trigger re-applies).
 type IoSig = Option<(u64, u64, u64, u64)>;
+type BudgetSig = (String, Option<u64>, Option<u64>, Option<u64>);
 type ProtectedLimitSig = (String, Option<(u64, u64)>, Option<u64>, Option<u64>, IoSig);
 type OffenderSig = (String, u64, u64, u64, Option<u64>, IoSig);
 
@@ -928,6 +1187,7 @@ struct AppliedSignature {
     protection: Vec<(String, u32, u64)>,
     protected_limits: Vec<ProtectedLimitSig>,
     offenders: Vec<OffenderSig>,
+    budgets: Vec<BudgetSig>,
     devices: Vec<String>,
 }
 
@@ -937,45 +1197,65 @@ impl AppliedSignature {
             io.as_ref()
                 .map(|io| (io.read_bps, io.write_bps, io.read_iops, io.write_iops))
         };
+        let mut protection: Vec<(String, u32, u64)> = step
+            .protection
+            .iter()
+            .map(|p| {
+                (
+                    p.cgroup.as_str().to_string(),
+                    p.cpu_weight,
+                    p.memory_low_bytes,
+                )
+            })
+            .collect();
+        protection.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut protected_limits: Vec<ProtectedLimitSig> = step
+            .protected_limits
+            .iter()
+            .map(|p| {
+                (
+                    p.cgroup.as_str().to_string(),
+                    p.cpu_max,
+                    p.memory_high_bytes,
+                    p.memory_max_bytes,
+                    io_sig(&p.io),
+                )
+            })
+            .collect();
+        protected_limits.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut offenders: Vec<OffenderSig> = step
+            .offenders
+            .iter()
+            .map(|o| {
+                (
+                    o.cgroup.as_str().to_string(),
+                    o.cpu_quota_usec,
+                    o.cpu_period_usec,
+                    o.memory_high_bytes,
+                    o.memory_max_bytes,
+                    io_sig(&o.io),
+                )
+            })
+            .collect();
+        offenders.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut budgets: Vec<BudgetSig> = step
+            .budgets
+            .iter()
+            .map(|b| {
+                (
+                    b.cgroup.as_str().to_string(),
+                    b.memory_high_bytes,
+                    b.memory_max_bytes,
+                    b.memory_swap_max_bytes,
+                )
+            })
+            .collect();
+        budgets.sort_by(|a, b| a.0.cmp(&b.0));
         Self {
-            protection: step
-                .protection
-                .iter()
-                .map(|p| {
-                    (
-                        p.cgroup.as_str().to_string(),
-                        p.cpu_weight,
-                        p.memory_low_bytes,
-                    )
-                })
-                .collect(),
-            protected_limits: step
-                .protected_limits
-                .iter()
-                .map(|p| {
-                    (
-                        p.cgroup.as_str().to_string(),
-                        p.cpu_max,
-                        p.memory_high_bytes,
-                        p.memory_max_bytes,
-                        io_sig(&p.io),
-                    )
-                })
-                .collect(),
-            offenders: step
-                .offenders
-                .iter()
-                .map(|o| {
-                    (
-                        o.cgroup.as_str().to_string(),
-                        o.cpu_quota_usec,
-                        o.cpu_period_usec,
-                        o.memory_high_bytes,
-                        o.memory_max_bytes,
-                        io_sig(&o.io),
-                    )
-                })
-                .collect(),
+            protection,
+            protected_limits,
+            offenders,
+            budgets,
             devices: devices.iter().map(|d| d.id.to_string()).collect(),
         }
     }
@@ -1118,6 +1398,9 @@ impl SurvivalActuator {
         {
             return;
         }
+        for budget in &step.budgets {
+            self.apply_budget(budget);
+        }
         for spec in &step.protection {
             self.apply_protection(spec);
         }
@@ -1169,6 +1452,36 @@ impl SurvivalActuator {
             Err(e) => {
                 warn!(cgroup = entry.cgroup, file = entry.file, error = %e, "failed to restore cgroup file");
                 false
+            }
+        }
+    }
+
+    /// Apply a hierarchical aggregate budget (for example `app.slice`) to bound
+    /// the total memory/swap of all applications beneath it.
+    fn apply_budget(&mut self, spec: &CgroupBudgetSpec) {
+        let cg = spec.cgroup.as_str();
+        if let Err(e) = self.ensure_controller(cg, "memory") {
+            debug!(cgroup = cg, error = %e, "memory controller unavailable for aggregate budget");
+        }
+        for (file, value) in [
+            ("memory.high", spec.memory_high_bytes),
+            ("memory.max", spec.memory_max_bytes),
+            ("memory.swap.max", spec.memory_swap_max_bytes),
+        ] {
+            let Some(bytes) = value else {
+                continue;
+            };
+            match read_cg_file(cg, file) {
+                Ok(original) => {
+                    if let Some(desired) = cap_memory_value(&original, bytes)
+                        && let Err(e) = self.apply_file(cg, file, &desired, &[])
+                    {
+                        warn!(cgroup = cg, file, error = %e, "failed to apply aggregate budget");
+                    }
+                }
+                Err(e) => {
+                    debug!(cgroup = cg, file, error = %e, "aggregate budget file not available; skipped")
+                }
             }
         }
     }
@@ -1663,6 +1976,17 @@ fn desired_entry_keys(step: &SurvivalStep, devices: &[DeviceRef]) -> BTreeSet<(S
     let mut add = |cgroup: &str, file: &str| {
         keys.insert((cgroup.to_string(), file.to_string()));
     };
+    for budget in &step.budgets {
+        if budget.memory_high_bytes.is_some() {
+            add(budget.cgroup.as_str(), "memory.high");
+        }
+        if budget.memory_max_bytes.is_some() {
+            add(budget.cgroup.as_str(), "memory.max");
+        }
+        if budget.memory_swap_max_bytes.is_some() {
+            add(budget.cgroup.as_str(), "memory.swap.max");
+        }
+    }
     for spec in &step.protection {
         add(spec.cgroup.as_str(), "cpu.weight");
         if spec.memory_low_bytes > 0 {
@@ -1982,7 +2306,7 @@ mod tests {
                 ),
                 cg("/system.slice/aliyun.service", 3.0, 30 << 20, 20 << 20),
                 cg("/system.slice/ssh.service", 1.0, 1 << 20, 8 << 20),
-                cg("/system.slice/idle.service", 0.2, 1 << 20, 100 << 20),
+                cg("/system.slice/idle.service", 0.2, 1 << 20, 10 << 20),
             ],
             1.0,
         );
@@ -2413,6 +2737,130 @@ mod tests {
             second_calm_ticks >= first_calm_ticks * 2,
             "rapid re-engage must require longer calm dwell: first={first_calm_ticks}, second={second_calm_ticks}"
         );
+    }
+
+    #[test]
+    fn aggregate_app_slice_budget_is_created_and_tightened() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.enable_aggregate_budget = true;
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let app = |name: &str, mem_mb: u64| {
+            cg(
+                &format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{name}.scope"),
+                10.0,
+                2 << 20,
+                mem_mb << 20,
+            )
+        };
+        // 31 GiB host with only 2 GiB available triggers memory pressure.
+        let mut snap = snapshot(
+            mem(31_000, 2_000),
+            vec![app("app-steam", 6_000), app("app-firefox", 4_000)],
+            0.0,
+        );
+        if let Some(memory) = snap.memory.as_mut() {
+            memory.swap_total_kb = 36_000 * 1024;
+            memory.swap_free_kb = 8_000 * 1024;
+        }
+        let mut t = t0;
+        policy.step(&snap, &cfg, t, 4);
+        t += Duration::from_secs(1);
+        let step = policy.step(&snap, &cfg, t, 4);
+        assert_eq!(step.state, SurvivalState::Active);
+        assert_eq!(step.budgets.len(), 1, "one aggregate budget for app.slice");
+        let budget = &step.budgets[0];
+        assert_eq!(
+            budget.cgroup.as_str(),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice"
+        );
+        let initial = budget.memory_high_bytes.expect("aggregate memory.high");
+        assert!(budget.memory_swap_max_bytes.is_some());
+        assert!(initial < 10_000u64 << 20);
+        for o in &step.offenders {
+            assert!(o.memory_high_bytes <= initial);
+        }
+
+        // Persistent pressure tightens the budget (AIMD) every control interval.
+        for _ in 0..4 {
+            t += Duration::from_secs(2);
+            let step = policy.step(&snap, &cfg, t, 4);
+            let current = step.budgets[0].memory_high_bytes.unwrap();
+            assert!(current <= initial);
+        }
+        let step = policy.step(&snap, &cfg, t + Duration::from_secs(2), 4);
+        let tightened = step.budgets[0].memory_high_bytes.unwrap();
+        assert!(
+            tightened < initial,
+            "budget should decrease under sustained pressure"
+        );
+        assert!(tightened >= 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn memory_pressure_ranks_offenders_by_memory_not_cpu() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.max_offenders = 1;
+        let mut policy = SurvivalPolicy::new();
+        let now = Instant::now();
+        let snap = snapshot(
+            mem(31_000, 2_000),
+            vec![
+                cg(
+                    "/user.slice/u/app.slice/app-browser.scope",
+                    1.0,
+                    1 << 20,
+                    4_000 << 20,
+                ),
+                cg(
+                    "/user.slice/u/app.slice/app-cpu.scope",
+                    95.0,
+                    1 << 20,
+                    1_000 << 20,
+                ),
+            ],
+            0.0,
+        );
+        policy.step(&snap, &cfg, now, 4);
+        let step = policy.step(&snap, &cfg, now + Duration::from_secs(1), 4);
+        assert_eq!(step.offenders.len(), 1);
+        assert_eq!(
+            step.offenders[0].cgroup.as_str(),
+            "/user.slice/u/app.slice/app-browser.scope",
+            "memory-triggered ranking must prioritize the larger memory consumer"
+        );
+    }
+
+    #[test]
+    fn offender_set_churn_is_debounced() {
+        let mut cfg = loaded_survival_cfg();
+        cfg.max_offenders = 1;
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let a = cg("/system.slice/a.service", 150.0, 10 << 20, 128 << 20);
+        let first = snapshot(mem(700, 40), vec![a.clone()], 0.0);
+        policy.step(&first, &cfg, t0, 2);
+        let step = policy.step(&first, &cfg, t0 + Duration::from_secs(1), 2);
+        assert_eq!(step.offenders[0].cgroup.as_str(), "/system.slice/a.service");
+
+        // Both exist; b is heavier. Within the 5s hold window the cohort stays stable.
+        let both = snapshot(
+            mem(700, 40),
+            vec![
+                cg("/system.slice/a.service", 150.0, 10 << 20, 128 << 20),
+                cg("/system.slice/b.service", 400.0, 100 << 20, 256 << 20),
+            ],
+            0.0,
+        );
+        let step = policy.step(&both, &cfg, t0 + Duration::from_secs(2), 2);
+        assert_eq!(
+            step.offenders[0].cgroup.as_str(),
+            "/system.slice/a.service",
+            "offender set should not churn inside the hold window"
+        );
+        // After the hold window the heavier target replaces it.
+        let step = policy.step(&both, &cfg, t0 + Duration::from_secs(8), 2);
+        assert_eq!(step.offenders[0].cgroup.as_str(), "/system.slice/b.service");
     }
 
     #[test]

@@ -257,6 +257,8 @@ cooldown_secs = 5
 rearm_secs = 10                    # 释放后至少 10s 才允许重新进入
 release_mem_margin_ratio = 0.015   # 释放迟滞：MemAvailable 需达到 触发阈值 + 1.5%×MemTotal 才算 calm
 release_pressure_ratio = 0.75      # PSI 释放阈值 = 触发阈值 × 0.75（低于该值才算 calm）
+enable_aggregate_budget = true     # 对 systemd app.slice 施加聚合 memory.high/swap.max 预算（覆盖全部桌面应用）
+aggregate_swap_cap_ratio = 0.15    # 聚合 swap.max = max(256MiB, MemTotal×0.15)，不超过总 swap
 protected_cgroups = [
   "/system.slice/ssh.service",
   "/system.slice/systemd-logind.service",
@@ -269,7 +271,7 @@ exclude_cgroups = ["/init.scope"]
 reserve_cpus = 1.0                 # 为非 offender 保留的 CPU 核数（下限 0.5×cores）
 max_offenders = 3
 offender_min_memory_bytes = 16777216
-memory_trigger_ratio = 0.20        # 仅内存触发时 offender 需占至少 20% MemTotal
+memory_trigger_ratio = 0.05        # 仅内存触发时 offender 需占至少 5% MemTotal（大内存主机避免门槛过高）
 offender_min_cpu_pct = 25.0
 offender_min_io_bps = 10485760     # 10 MiB/s
 offender_memory_ratio = 0.35       # offender 整体内存上限 ≤ 35%×MemTotal（并受可用余量约束）

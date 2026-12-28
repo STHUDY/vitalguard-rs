@@ -18,8 +18,8 @@ use iced::{
 };
 
 use model::{
-    AppliedLimitStatus, HistoryRecord, HistorySample, OffenderStatus, ProcessInfoStatus,
-    ProtectedLimitStatus, RuntimeStatus, SurvivalSettingsStatus,
+    AppliedLimitStatus, FileProcessRules, HistoryRecord, HistorySample, OffenderStatus,
+    ProcessInfoStatus, ProtectedLimitStatus, RuntimeStatus, SurvivalSettingsStatus,
 };
 use settings::NotifySettings;
 
@@ -385,6 +385,8 @@ enum Message {
     ShowSkipped(bool),
     ProcessFilterChanged(ProcessFilter),
     SelectProcess(String),
+    ProcessTargetSelected(String),
+    ProcessRulesLoaded(Result<Vec<FileProcessRules>, String>),
     CustomChanged(String),
     AddCustom(ProcessLevel),
     SetProcessLevel { comm: String, level: ProcessLevel },
@@ -445,6 +447,10 @@ struct App {
     show_skipped: bool,
     process_filter: ProcessFilter,
     selected_process: Option<String>,
+    process_target: Option<String>,
+    process_files: Vec<FileProcessRules>,
+    process_rules_inflight: bool,
+    process_rules_error: Option<String>,
     custom_pattern: String,
     selected: BTreeSet<String>,
     throttle_selected: BTreeSet<String>,
@@ -510,6 +516,10 @@ impl App {
             show_skipped: false,
             process_filter: ProcessFilter::All,
             selected_process: None,
+            process_target: None,
+            process_files: Vec::new(),
+            process_rules_inflight: true,
+            process_rules_error: None,
             custom_pattern: String::new(),
             selected: BTreeSet::new(),
             throttle_selected: BTreeSet::new(),
@@ -555,6 +565,10 @@ impl App {
             Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded),
             Task::perform(async { ipc::fetch_history(4000) }, Message::HistoryLoaded),
             Task::perform(async { ipc::fetch_processes() }, Message::ProcessesLoaded),
+            Task::perform(
+                async { ipc::fetch_process_rules() },
+                Message::ProcessRulesLoaded,
+            ),
             window::latest().map(Message::WindowId),
         ]);
         (state, tasks)
@@ -568,11 +582,26 @@ impl App {
     }
 
     fn sync_managed(&mut self, status: &RuntimeStatus) {
-        if !self.dirty {
+        if self.dirty {
+            return;
+        }
+        // Status sync only reflects the dedicated GUI config file; other
+        // target files are loaded via list_process_rules instead.
+        if self.process_target.as_deref() == Some(status.daemon.gui_config_path.as_str()) {
             self.synced_managed = status.managed_processes.clone();
             self.selected = status.managed_processes.iter().cloned().collect();
             self.synced_throttle = status.managed_throttle_processes.clone();
             self.throttle_selected = status.managed_throttle_processes.iter().cloned().collect();
+        }
+    }
+
+    fn load_rules_for_target(&mut self, path: &str) {
+        if let Some(file) = self.process_files.iter().find(|f| f.path == path).cloned() {
+            self.selected = file.critical_processes.iter().cloned().collect();
+            self.throttle_selected = file.throttle_processes.iter().cloned().collect();
+            self.synced_managed = file.critical_processes;
+            self.synced_throttle = file.throttle_processes;
+            self.dirty = false;
         }
     }
 
@@ -582,37 +611,76 @@ impl App {
         self.dirty = self.selected != synced_critical || self.throttle_selected != synced_throttle;
     }
 
-    /// Patterns contributed by base config files: merged critical patterns
-    /// minus exactly the entries managed in the GUI config file (multiset
-    /// difference, so a rule duplicated in both base and GUI still counts as
-    /// a read-only base rule).
+    fn base_critical_source(&self, comm: &str) -> Option<String> {
+        let target = self.process_target.as_deref();
+        self.process_files
+            .iter()
+            .filter(|f| Some(f.path.as_str()) != target)
+            .find(|f| {
+                f.critical_processes
+                    .iter()
+                    .any(|p| pattern_matches(p, comm))
+            })
+            .map(|f| f.path.clone())
+    }
+
+    /// Critical patterns contributed by config files other than the current
+    /// write target. Those stay read-only in the process settings UI.
     fn base_critical_patterns(&self) -> Vec<String> {
-        let Some(status) = &self.status else {
-            return Vec::new();
-        };
-        let mut managed_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for pattern in &status.managed_processes {
-            *managed_counts.entry(pattern.as_str()).or_insert(0) += 1;
-        }
-        let mut base = Vec::new();
-        for pattern in &status.configured_processes {
-            if let Some(count) = managed_counts.get_mut(pattern.as_str())
-                && *count > 0
+        if self.process_files.is_empty() {
+            // Fallback before per-file rules are fetched: merged patterns minus
+            // the GUI config file's managed list.
+            let Some(status) = &self.status else {
+                return Vec::new();
+            };
+            if self
+                .process_target
+                .as_deref()
+                .is_some_and(|t| t != status.daemon.gui_config_path)
             {
-                *count -= 1;
+                return Vec::new();
+            }
+            let mut managed_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for pattern in &status.managed_processes {
+                *managed_counts.entry(pattern.as_str()).or_insert(0) += 1;
+            }
+            let mut base = Vec::new();
+            for pattern in &status.configured_processes {
+                if let Some(count) = managed_counts.get_mut(pattern.as_str())
+                    && *count > 0
+                {
+                    *count -= 1;
+                    continue;
+                }
+                if !base.contains(pattern) {
+                    base.push(pattern.clone());
+                }
+            }
+            return base;
+        }
+        let target = self.process_target.as_deref();
+        let mut base = Vec::new();
+        for file in &self.process_files {
+            if Some(file.path.as_str()) == target {
                 continue;
             }
-            if !base.contains(pattern) {
-                base.push(pattern.clone());
+            for pattern in &file.critical_processes {
+                if !base.contains(pattern) {
+                    base.push(pattern.clone());
+                }
             }
         }
         base
     }
 
     fn is_base_critical(&self, comm: &str) -> bool {
-        self.base_critical_patterns()
-            .iter()
-            .any(|p| pattern_matches(p, comm))
+        if self.process_files.is_empty() {
+            return self
+                .base_critical_patterns()
+                .iter()
+                .any(|p| pattern_matches(p, comm));
+        }
+        self.base_critical_source(comm).is_some()
     }
 
     fn level_of(&self, comm: &str) -> ProcessLevel {
@@ -820,6 +888,13 @@ impl App {
                         Message::ConfigListLoaded,
                     ));
                 }
+                if self.tab == Tab::ProcessSettings && !self.process_rules_inflight {
+                    self.process_rules_inflight = true;
+                    tasks.push(Task::perform(
+                        async { ipc::fetch_process_rules() },
+                        Message::ProcessRulesLoaded,
+                    ));
+                }
                 Task::batch(tasks)
             }
             Message::Tab(tab) => {
@@ -859,6 +934,13 @@ impl App {
                         Message::ConfigListLoaded,
                     ));
                 }
+                if tab == Tab::ProcessSettings && !self.process_rules_inflight {
+                    self.process_rules_inflight = true;
+                    tasks.push(Task::perform(
+                        async { ipc::fetch_process_rules() },
+                        Message::ProcessRulesLoaded,
+                    ));
+                }
                 Task::batch(tasks)
             }
             Message::StatusLoaded(result) => {
@@ -868,6 +950,9 @@ impl App {
                     Ok(status) => {
                         self.online = is_online(&status, self.now_ms);
                         self.status_error = None;
+                        if self.process_target.is_none() {
+                            self.process_target = Some(status.daemon.gui_config_path.clone());
+                        }
                         self.sync_survival_form(&status);
                         self.sync_managed(&status);
                         self.status = Some(status);
@@ -928,6 +1013,55 @@ impl App {
             }
             Message::SelectProcess(comm) => {
                 self.selected_process = Some(comm);
+                Task::none()
+            }
+            Message::ProcessTargetSelected(path) => {
+                if self.process_target.as_deref() == Some(path.as_str()) {
+                    return Task::none();
+                }
+                if self.dirty {
+                    self.feedback = Some(Feedback {
+                        ok: false,
+                        text: "当前有未保存的进程策略修改：请先保存或撤销修改，再切换写入目标配置文件。".to_string(),
+                    });
+                    return Task::none();
+                }
+                self.process_target = Some(path.clone());
+                self.feedback = None;
+                self.load_rules_for_target(&path);
+                Task::none()
+            }
+            Message::ProcessRulesLoaded(result) => {
+                self.process_rules_inflight = false;
+                match result {
+                    Ok(files) => {
+                        self.process_files = files;
+                        self.process_rules_error = None;
+                        if self.process_target.is_none()
+                            && let Some(status) = &self.status
+                        {
+                            self.process_target = Some(status.daemon.gui_config_path.clone());
+                        }
+                        let target_missing = self
+                            .process_target
+                            .as_deref()
+                            .is_some_and(|t| !self.process_files.iter().any(|f| f.path == t));
+                        if target_missing {
+                            let preferred = self
+                                .status
+                                .as_ref()
+                                .map(|s| s.daemon.gui_config_path.clone());
+                            self.process_target = preferred
+                                .or_else(|| self.process_files.first().map(|f| f.path.clone()));
+                        }
+                        if !self.dirty
+                            && let Some(target) = self.process_target.clone()
+                        {
+                            self.load_rules_for_target(&target);
+                        }
+                    }
+                    Err(e) => self.process_rules_error = Some(e),
+                }
                 Task::none()
             }
             Message::CustomChanged(value) => {
@@ -1002,10 +1136,17 @@ impl App {
                 Task::none()
             }
             Message::ResetSelection => {
-                if let Some(status) = &self.status {
+                if let Some(target) = self.process_target.clone()
+                    && self.process_files.iter().any(|f| f.path == target)
+                {
+                    self.load_rules_for_target(&target);
+                    self.feedback = None;
+                } else if let Some(status) = &self.status {
                     self.selected = status.managed_processes.iter().cloned().collect();
                     self.throttle_selected =
                         status.managed_throttle_processes.iter().cloned().collect();
+                    self.synced_managed = status.managed_processes.clone();
+                    self.synced_throttle = status.managed_throttle_processes.clone();
                     self.dirty = false;
                     self.feedback = None;
                 }
@@ -1015,12 +1156,19 @@ impl App {
                 if self.saving {
                     return Task::none();
                 }
+                let Some(target) = self.process_target.clone() else {
+                    self.feedback = Some(Feedback {
+                        ok: false,
+                        text: "尚未选择写入目标配置文件".to_string(),
+                    });
+                    return Task::none();
+                };
                 self.saving = true;
                 self.feedback = None;
                 let critical: Vec<String> = self.selected.iter().cloned().collect();
                 let throttle: Vec<String> = self.throttle_selected.iter().cloned().collect();
                 Task::perform(
-                    async move { ipc::save_process_levels(critical, throttle) },
+                    async move { ipc::save_process_rules(target, critical, throttle) },
                     Message::ProcessesSaved,
                 )
             }
@@ -1035,7 +1183,14 @@ impl App {
                             ok: true,
                             text: msg,
                         });
-                        Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded)
+                        self.process_rules_inflight = true;
+                        Task::batch([
+                            Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded),
+                            Task::perform(
+                                async { ipc::fetch_process_rules() },
+                                Message::ProcessRulesLoaded,
+                            ),
+                        ])
                     }
                     Err(e) => {
                         self.feedback = Some(Feedback { ok: false, text: e });
@@ -1325,12 +1480,17 @@ impl App {
                             text: msg,
                         });
                         self.config_inflight = true;
+                        self.process_rules_inflight = true;
                         Task::batch([
                             Task::perform(
                                 async { ipc::fetch_config_files() },
                                 Message::ConfigListLoaded,
                             ),
                             Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded),
+                            Task::perform(
+                                async { ipc::fetch_process_rules() },
+                                Message::ProcessRulesLoaded,
+                            ),
                         ])
                     }
                     Err(e) => {
@@ -2222,6 +2382,21 @@ impl App {
             .selected_process
             .as_deref()
             .and_then(|comm| all_groups.iter().find(|g| g.comm == comm));
+        let current_target = self
+            .process_target
+            .clone()
+            .unwrap_or_else(|| status.daemon.gui_config_path.clone());
+        let current_target_name = current_target
+            .rsplit('/')
+            .next()
+            .unwrap_or(&current_target)
+            .to_string();
+        let mut target_paths: Vec<String> =
+            self.process_files.iter().map(|f| f.path.clone()).collect();
+        if !target_paths.iter().any(|p| p == &current_target) {
+            target_paths.push(current_target.clone());
+            target_paths.sort();
+        }
 
         let mut col = column![].spacing(14).width(Fill);
 
@@ -2279,56 +2454,102 @@ impl App {
             );
         }
 
-        // Sticky save bar
+        if let Some(err) = &self.process_rules_error {
+            col = col.push(
+                container(text(err.clone()).size(12).color(C_RED))
+                    .padding([10, 13])
+                    .width(Fill)
+                    .style(|_| notice_style(C_RED)),
+            );
+        }
+
+        // Sticky save bar with write-target selector
+        let mut target_buttons: Vec<El<'_>> = Vec::new();
+        for path in &target_paths {
+            let active = path == &current_target;
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            let path_for_click = path.clone();
+            target_buttons.push(
+                button(
+                    text(name)
+                        .size(11.5)
+                        .color(if active { C_TEXT } else { C_MUTED })
+                        .font(Font::MONOSPACE),
+                )
+                .padding([5, 10])
+                .style(move |theme, status| range_button_style(theme, status, active))
+                .on_press(Message::ProcessTargetSelected(path_for_click))
+                .into(),
+            );
+        }
+        let target_row = row(target_buttons)
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .wrap();
         col = col.push(card(
-            row![
-                column![
-                    row![
-                        text("保存进程策略").size(12).color(C_TEXT),
-                        if self.dirty {
-                            badge("有未保存修改", C_AMBER)
-                        } else {
-                            badge("与已保存配置一致", C_GREEN)
-                        },
+            column![
+                row![
+                    column![
+                        row![
+                            text("保存进程策略").size(12).color(C_TEXT),
+                            if self.dirty {
+                                badge("有未保存修改", C_AMBER)
+                            } else {
+                                badge("与目标文件一致", C_GREEN)
+                            },
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(format!(
+                            "当前写入目标：{} · 保存时通过 pkexec 管理员认证，由 root 守护进程校验并写入该配置文件后热加载。",
+                            truncate(&current_target, 88)
+                        ))
+                        .size(11)
+                        .color(C_MUTED_2),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(format!(
-                        "保存时通过 pkexec 管理员认证，由 root 守护进程校验并写入 {} 后热加载。",
-                        status.daemon.gui_config_path
-                    ))
-                    .size(11)
-                    .color(C_MUTED_2),
-                ]
-                .spacing(3)
-                .width(Fill),
-                button(text("撤销修改").size(12).color(C_TEXT))
-                    .padding([8, 12])
-                    .style(secondary_button)
+                    .spacing(3)
+                    .width(Fill),
+                    button(text("撤销修改").size(12).color(C_TEXT))
+                        .padding([8, 12])
+                        .style(secondary_button)
+                        .on_press_maybe(if self.dirty && !self.saving {
+                            Some(Message::ResetSelection)
+                        } else {
+                            None
+                        }),
+                    button(
+                        text(if self.saving {
+                            "认证/保存中…"
+                        } else {
+                            "保存到目标文件（需管理员密码）"
+                        })
+                        .size(12)
+                        .color(Color::from_rgb(0.06, 0.08, 0.08)),
+                    )
+                    .padding([8, 14])
+                    .style(primary_button)
                     .on_press_maybe(if self.dirty && !self.saving {
-                        Some(Message::ResetSelection)
+                        Some(Message::SaveProcesses)
                     } else {
                         None
                     }),
-                button(
-                    text(if self.saving {
-                        "认证/保存中…"
-                    } else {
-                        "保存进程设置（需管理员密码）"
-                    })
-                    .size(12)
-                    .color(Color::from_rgb(0.06, 0.08, 0.08)),
-                )
-                .padding([8, 14])
-                .style(primary_button)
-                .on_press_maybe(if self.dirty && !self.saving {
-                    Some(Message::SaveProcesses)
-                } else {
-                    None
-                }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Fill),
+                row![
+                    text("写入目标配置文件")
+                        .size(11.5)
+                        .color(C_MUTED)
+                        .width(Length::Shrink),
+                    target_row,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Fill),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center)
+            .spacing(8)
             .width(Fill),
         ));
 
@@ -2500,9 +2721,12 @@ impl App {
             );
         }
         list_col = list_col.push(
-            text("点击进程可在右侧单独设置策略；仅影响 GUI 配置文件，不会修改基础配置文件。")
-                .size(10.5)
-                .color(C_MUTED_2),
+            text(format!(
+                "点击进程可在右侧单独设置策略；保存时只写入上方选择的写入目标（{}），其他配置文件保持不变。",
+                current_target_name
+            ))
+            .size(10.5)
+            .color(C_MUTED_2),
         );
 
         // Right column: detail + custom/managed rules
@@ -2546,19 +2770,51 @@ impl App {
                 .style(row_box_style),
             );
             if level == ProcessLevel::BaseCritical {
+                let source = self.base_critical_source(&comm);
+                let source_name = source
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').next())
+                    .unwrap_or("其他配置文件")
+                    .to_string();
+                let mut source_buttons: Vec<El<'_>> = Vec::new();
+                if let Some(source) = source {
+                    let source_name_for_btn = source_name.clone();
+                    source_buttons.push(
+                        button(
+                            text(format!("切换写入目标到 {source_name_for_btn}"))
+                                .size(11.5)
+                                .color(C_TEXT),
+                        )
+                        .padding([6, 10])
+                        .style(secondary_button)
+                        .on_press(Message::ProcessTargetSelected(source))
+                        .into(),
+                    );
+                }
+                source_buttons.push(
+                    button(text("前往配置文件页").size(11.5).color(C_TEXT))
+                        .padding([6, 10])
+                        .style(secondary_button)
+                        .on_press(Message::Tab(Tab::ConfigFiles))
+                        .into(),
+                );
                 detail_col = detail_col.push(
                     container(
                         column![
-                            text("该程序由基础配置文件保护（只读），GUI 不能取消或降级。")
-                                .size(12)
-                                .color(C_GREEN),
-                            text("如需调整，请到“配置文件”页编辑对应 TOML 文件。")
-                                .size(11)
-                                .color(C_MUTED),
-                            button(text("前往配置文件页").size(11.5).color(C_TEXT))
-                                .padding([6, 10])
-                                .style(secondary_button)
-                                .on_press(Message::Tab(Tab::ConfigFiles)),
+                            text(format!(
+                                "该程序由基础配置文件 {source_name} 中的 [protection].critical_processes 保护（基础保护规则），当前写入目标 {current_target_name} 无法修改它。"
+                            ))
+                            .size(12)
+                            .color(C_GREEN),
+                            text(format!(
+                                "把写入目标切换到 {source_name} 后，即可在右侧修改或取消这条基础保护规则；保存前不会影响其他文件。"
+                            ))
+                            .size(11)
+                            .color(C_MUTED),
+                            row(source_buttons)
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .wrap(),
                         ]
                         .spacing(6)
                         .align_x(Alignment::Start),
@@ -2659,7 +2915,8 @@ impl App {
         manage_col = manage_col.push(
             row![
                 text(format!(
-                    "已保存的 GUI 规则 · 关键 {} / 优先限制 {}",
+                    "{} 中的规则 · 关键 {} / 优先限制 {}",
+                    current_target_name,
                     self.selected.len(),
                     self.throttle_selected.len()
                 ))
@@ -2678,9 +2935,12 @@ impl App {
         );
         if self.selected.is_empty() && self.throttle_selected.is_empty() {
             manage_col = manage_col.push(
-                text("暂无 GUI 单独规则；所有进程使用基础配置或普通策略。")
-                    .size(11)
-                    .color(C_MUTED_2),
+                text(format!(
+                    "{} 中暂无进程规则；其他配置文件中的保护规则仍然生效。",
+                    current_target_name
+                ))
+                .size(11)
+                .color(C_MUTED_2),
             );
         } else {
             for (level, set) in [
@@ -2723,9 +2983,12 @@ impl App {
             }
         }
         manage_col = manage_col.push(
-            text("点击规则后的 × 仅移除 GUI 中的设置；基础配置文件中的规则不受影响。")
-                .size(10.5)
-                .color(C_MUTED_2),
+            text(format!(
+                "点击规则后的 × 仅从待保存列表中移除；点击顶部保存后才会写入 {}，其他配置文件中的规则不受影响。",
+                current_target_name
+            ))
+            .size(10.5)
+            .color(C_MUTED_2),
         );
 
         let right_col = column![card(detail_col), card(manage_col)]
@@ -2757,9 +3020,12 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .width(Fill),
-            text("来自基础配置文件（如 10-system.toml、20-desktop.toml），在列表中显示为“基础保护”，GUI 保存不会覆盖或删除这些规则。")
-                .size(11)
-                .color(C_MUTED_2),
+            text(format!(
+                "来自其他配置文件（当前写入目标 {} 之外）的保护规则，在列表中显示为“基础保护（只读）”；把写入目标切换到对应文件即可编辑。",
+                current_target_name
+            ))
+            .size(11)
+            .color(C_MUTED_2),
         ]
         .spacing(4)
         .width(Fill);
@@ -4163,7 +4429,9 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
 
 fn level_description(level: ProcessLevel) -> &'static str {
     match level {
-        ProcessLevel::Critical => "永不被限制；资源紧张时提升 CPU 权重与内存保底",
+        ProcessLevel::Critical => {
+            "写入目标文件的 [protection].critical_processes；永不被限制，资源紧张时提升 CPU 权重与内存保底"
+        }
         ProcessLevel::Throttle => "标记为 bulk 低优先级；压力出现时优先成为限制对象",
         ProcessLevel::Normal => "不添加 GUI 规则；跟随全局策略按负载自然入选",
         ProcessLevel::BaseCritical => "来自基础配置文件的保护规则，在 GUI 中只读",

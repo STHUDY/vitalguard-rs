@@ -528,6 +528,7 @@ dependencies = [
  "signal-hook",
  "thiserror",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]

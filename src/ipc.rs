@@ -55,6 +55,11 @@ pub enum ControlRequestKind {
         path: String,
         content: String,
     },
+    ProcessRules {
+        path: String,
+        critical_processes: Vec<String>,
+        throttle_processes: Vec<String>,
+    },
 }
 
 pub struct ControlRequest {
@@ -76,6 +81,7 @@ struct IpcData {
     processes: Vec<ProcessInfoStatus>,
     processes_json: Option<Arc<str>>,
     config_roots: Vec<PathBuf>,
+    gui_config_path: Option<PathBuf>,
     control: VecDeque<ControlRequest>,
 }
 
@@ -87,6 +93,12 @@ impl IpcState {
     pub fn set_config_roots(&self, roots: Vec<PathBuf>) {
         if let Ok(mut data) = self.inner.lock() {
             data.config_roots = roots;
+        }
+    }
+
+    pub fn set_gui_config_path(&self, path: PathBuf) {
+        if let Ok(mut data) = self.inner.lock() {
+            data.gui_config_path = Some(path);
         }
     }
 
@@ -105,6 +117,34 @@ impl IpcState {
     fn read_config_file(&self, path: &str) -> Result<String, String> {
         let roots = self.config_roots();
         gui_config::read_config_file(&roots, path)
+    }
+
+    fn list_process_rules(&self) -> Result<Vec<gui_config::FileProcessRules>, String> {
+        let roots = self.config_roots();
+        let mut files = gui_config::list_config_files(&roots);
+        let gui_path = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|data| data.gui_config_path.clone());
+        if let Some(gui_path) = gui_path
+            && let Ok(target) =
+                gui_config::validate_config_file_path(&roots, &gui_path.display().to_string())
+        {
+            let target = target.display().to_string();
+            if !files.contains(&target) {
+                files.push(target);
+                files.sort();
+            }
+        }
+        let mut out = Vec::new();
+        for path in files {
+            match gui_config::read_process_rules_from_path(Path::new(&path)) {
+                Ok(rules) => out.push(rules),
+                Err(e) => warn!(path, error = %e, "failed to read per-file process rules; skipped"),
+            }
+        }
+        Ok(out)
     }
 
     pub fn update_status(&self, status: RuntimeStatus) {
@@ -266,6 +306,19 @@ impl IpcState {
         self.submit_control(ControlRequestKind::WriteConfigFile { path, content })
     }
 
+    pub fn submit_set_process_rules(
+        &self,
+        path: String,
+        critical_processes: Vec<String>,
+        throttle_processes: Vec<String>,
+    ) -> Result<String, String> {
+        self.submit_control(ControlRequestKind::ProcessRules {
+            path,
+            critical_processes,
+            throttle_processes,
+        })
+    }
+
     fn submit_control(&self, kind: ControlRequestKind) -> Result<String, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -326,6 +379,13 @@ enum IpcRequest {
     WriteConfigFile {
         path: String,
         content: String,
+    },
+    ListProcessRules,
+    SetProcessRules {
+        path: String,
+        critical_processes: Vec<String>,
+        #[serde(default)]
+        throttle_processes: Vec<String>,
     },
     Ping,
 }
@@ -471,6 +531,25 @@ fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcRespons
                 );
             }
             match state.submit_write_config_file(path, content) {
+                Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
+                Err(e) => IpcResponse::error(e),
+            }
+        }
+        IpcRequest::ListProcessRules => match state.list_process_rules() {
+            Ok(files) => IpcResponse::ok_value(&json!({ "files": files })),
+            Err(e) => IpcResponse::error(e),
+        },
+        IpcRequest::SetProcessRules {
+            path,
+            critical_processes,
+            throttle_processes,
+        } => {
+            if !control_allowed_uid(peer) {
+                return IpcResponse::error(
+                    "permission denied: configuration changes require root authentication (pkexec)",
+                );
+            }
+            match state.submit_set_process_rules(path, critical_processes, throttle_processes) {
                 Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
                 Err(e) => IpcResponse::error(e),
             }
@@ -748,6 +827,62 @@ mod tests {
         assert_eq!(write_value["ok"], false);
         assert!(
             write_value["error"]
+                .as_str()
+                .unwrap()
+                .contains("permission denied")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_process_rules_reports_per_file_rules_and_set_requires_root() {
+        let id = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vitalguard-rs-ipc-rules-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("10-rules.toml");
+        fs::write(
+            &file,
+            "[protection]\ncritical_processes = [\"sshd\"]\n\n[[priority.rules]]\nclass = \"bulk\"\ncomm = [\"heavy\"]\n\n[[priority.rules]]\nclass = \"interactive\"\ncomm = [\"keep\"]\n",
+        )
+        .unwrap();
+        let state = IpcState::new();
+        state.set_config_roots(vec![fs::canonicalize(&dir).unwrap()]);
+        let gui_path = dir.join("50-gui.toml");
+        state.set_gui_config_path(gui_path.clone());
+        let list = handle_request(&state, r#"{"cmd":"list_process_rules"}"#, Some(1000));
+        let list_value: Value = serde_json::from_str(&list.encode()).unwrap();
+        assert_eq!(list_value["ok"], true);
+        let files = list_value["data"]["files"].as_array().unwrap();
+        let rules = files
+            .iter()
+            .find(|f| f["path"] == file.display().to_string().as_str())
+            .expect("rules file present");
+        assert_eq!(rules["critical_processes"], json!(["sshd"]));
+        assert_eq!(rules["throttle_processes"], json!(["heavy"]));
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == gui_path.display().to_string().as_str())
+        );
+        let denied = handle_request(
+            &state,
+            &json!({
+                "cmd": "set_process_rules",
+                "path": file.display().to_string(),
+                "critical_processes": ["sshd"],
+                "throttle_processes": []
+            })
+            .to_string(),
+            Some(1000),
+        );
+        let denied_value: Value = serde_json::from_str(&denied.encode()).unwrap();
+        assert_eq!(denied_value["ok"], false);
+        assert!(
+            denied_value["error"]
                 .as_str()
                 .unwrap()
                 .contains("permission denied")

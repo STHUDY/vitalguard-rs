@@ -141,6 +141,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     let started_at_unix_ms = now_unix_ms();
     let ipc_state = IpcState::new();
     ipc_state.set_config_roots(gui_config::config_roots(&config_inputs, &gui_config_path));
+    ipc_state.set_gui_config_path(gui_config_path.clone());
     let mut ipc_server = if opts.dry_run {
         None
     } else {
@@ -770,6 +771,54 @@ fn apply_control_request(
             }
             Ok(format!(
                 "已保存并热加载 {}（下一 tick 生效）",
+                target.display()
+            ))
+        }
+        ControlRequestKind::ProcessRules {
+            path,
+            critical_processes,
+            throttle_processes,
+        } => {
+            let roots = gui_config::config_roots(config_inputs, gui_path);
+            let target = gui_config::validate_config_file_path(&roots, &path)?;
+            let active = Config::expand_paths(config_inputs).unwrap_or_default();
+            let covered = target == gui_path
+                || config_input_covers(config_inputs, &target)
+                || active.iter().any(|p| p == &target);
+            if !covered {
+                return Err(format!(
+                    "配置文件 {} 未被守护进程加载，无法热加载进程规则",
+                    target.display()
+                ));
+            }
+            let previous = fs::read_to_string(&target).ok();
+            gui_config::save_process_rules_in_file(
+                &target,
+                &critical_processes,
+                &throttle_processes,
+            )?;
+            let mut files = config_inputs.clone();
+            if target == gui_path && !config_input_covers(&files, &target) {
+                files.push(target.clone());
+            }
+            if let Err(e) = reload_config_files(cfg, classifier, &files) {
+                match previous {
+                    Some(previous) => {
+                        let _ = gui_config::write_config_file_atomic(&target, &previous);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+                return Err(format!("配置校验失败，已回滚 {}: {e}", target.display()));
+            }
+            *config_inputs = files;
+            *managed_processes = gui_config::load_managed_processes(gui_path);
+            *managed_throttle_processes = gui_config::load_managed_throttle_processes(gui_path);
+            Ok(format!(
+                "已保存并热加载：{} 条关键保护、{} 条优先限制规则已写入 {}（下一 tick 生效）",
+                critical_processes.len(),
+                throttle_processes.len(),
                 target.display()
             ))
         }

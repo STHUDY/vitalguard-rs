@@ -8,12 +8,12 @@
 
 | 格式 | 文件示例 | 适用系统 | 安装方式 |
 |---|---|---|---|
-| Arch / pacman | `vitalguard-rs-0.2.1-7-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
-| Debian / apt | `vitalguard-rs_0.2.1-7_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
-| RPM / yum / dnf | `vitalguard-rs-0.2.1-7.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
+| Arch / pacman | `vitalguard-rs-0.2.1-8-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>` |
+| Debian / apt | `vitalguard-rs_0.2.1-8_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>` |
+| RPM / yum / dnf | `vitalguard-rs-0.2.1-8.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
 | 普通二进制 | `vitalguard-rs-0.2.1-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
-| GUI（Arch / pacman） | `vitalguard-rs-gui-0.2.1-7-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>`，依赖 `vitalguard-rs` |
-| GUI（Debian / apt） | `vitalguard-rs-gui_0.2.1-7_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>`，依赖 `vitalguard-rs` |
+| GUI（Arch / pacman） | `vitalguard-rs-gui-0.2.1-8-x86_64.pkg.tar.zst` | Arch Linux、Manjaro 等 | `sudo pacman -U <文件>`，依赖 `vitalguard-rs` |
+| GUI（Debian / apt） | `vitalguard-rs-gui_0.2.1-8_amd64.deb` | Debian、Ubuntu、Linux Mint 等 | `sudo apt install ./<文件>`，依赖 `vitalguard-rs` |
 | GUI（普通二进制） | `vitalguard-rs-gui-0.2.1-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后运行 `./scripts/install-desktop.sh` 可选注册图标/桌面入口 |
 
 0.2.0 起，主仓库发布树在 `gui/` 目录同时包含 `vitalguard-rs-gui` 完整源码（独立 orphan 分支 `vitalguard-rs-gui` 同步维护，版本与主程序统一）。GUI 包依赖主程序包 `vitalguard-rs`，请一起安装；GUI 以当前普通用户身份运行，通过 Unix socket 与 daemon 通讯。
@@ -40,7 +40,7 @@ systemctl status vitalguard-rs
 | `/etc/vitalguard-rs/10-system.toml` | 系统/SSH 链路的保护配置 | 标记为配置文件：Arch 使用 `backup`，deb 使用 `conffiles`，rpm 使用 `%config(noreplace)`；升级时不会覆盖用户修改 |
 | `/etc/vitalguard-rs/20-desktop.toml` | 桌面程序保护配置 | 同上 |
 | `/etc/vitalguard-rs/50-gui.toml` | 由 `vitalguard-rs-gui` 通过管理员认证（pkexec）+ daemon IPC 写入的逐程序处理策略（关键保护 / 优先限制 / 普通）、全局保活等级与 `[survival]` 详细参数 | 首次在 GUI 保存时由 root daemon 创建/更新；修改后 daemon 热加载合并配置 |
-| `/etc/vitalguard-rs/*.toml` | 守护进程加载的任意配置文件，可在 GUI“配置文件”页直接编辑（同样经 pkexec + root daemon 校验后原子写入，失败自动回滚） | 安装后存在基础文件；GUI 新建文件保存后立即热加载 |
+| `/etc/vitalguard-rs/*.toml` | 守护进程加载的任意配置文件，可在 GUI“配置文件”页直接编辑，也可在“进程设置”页选择为进程规则的写入目标（均经 pkexec + root daemon 校验后原子写入，失败自动回滚） | 安装后存在基础文件；GUI 新建文件保存后立即热加载 |
 | `/usr/share/vitalguard-rs/locales/en.toml` | 英文语言包 | 所有安装包相同 |
 | `/usr/share/vitalguard-rs/locales/zh-CN.toml` | 简体中文语言包 | 所有安装包相同 |
 | `/usr/lib/systemd/system/vitalguard-rs.service` | systemd 服务单元 | Arch 与 RPM 使用此路径 |

@@ -10,7 +10,9 @@
   - `{"cmd":"status"}`：当前运行状态、保活状态、已施加限制；
   - `{"cmd":"history","limit":4000}`：历史事件与周期采样；
   - `{"cmd":"processes"}`：当前运行进程列表（含分类与优先级类）；
-  - `{"cmd":"set_protection_settings", ...}`：保存逐程序保活等级（`processes`=关键保护、`throttle_processes`=优先限制/`bulk`）及/或 `survival` 策略参数；三个字段均可选，仅更新提供的部分；仅 root 可调用，由 root daemon 校验后写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载；
+  - `{"cmd":"list_process_rules"}`：读取每个配置文件中的 `critical_processes` 与 `bulk` 优先限制规则；
+  - `{"cmd":"set_process_rules","path":"...","critical_processes":[...],"throttle_processes":[...]}`：把进程设置写入指定配置文件（保留该文件其他配置段/注释/非 bulk 优先级规则；仅 root 可调用，daemon 校验后热加载，失败自动回滚）；
+  - `{"cmd":"set_protection_settings", ...}`：保存全局保活策略（`survival`）或兼容旧的 50-gui 进程规则写入（`processes`/`throttle_processes`/`survival` 均可选，仅更新提供的部分）；仅 root 可调用；
   - `{"cmd":"list_config_files"}` / `{"cmd":"read_config_file","path":"..."}`：列出/读取配置目录下的 `.toml` 文件；
   - `{"cmd":"write_config_file","path":"...","content":"..."}`：原子写入任意允许的配置文件（仅 root；daemon 校验合并配置，失败自动回滚）；
   - `{"cmd":"ping"}`。
@@ -21,7 +23,7 @@
 ## 功能
 
 - **总览**：保活状态、触发原因、CPU/内存/I/O PSI、可用内存、受压与保护对象数量、最近事件；
-- **进程设置**：左侧按 comm 聚合展示运行进程（支持搜索、按策略筛选、显示跳过项），点击进程后在右侧查看详情并单独设置处理策略（关键保护 / 优先限制 / 普通），另有自定义通配符规则、已保存 GUI 规则管理与基础保护只读标记；保存仅提交进程策略，需管理员密码并热加载；
+- **进程设置**：左侧按 comm 聚合展示运行进程（支持搜索、按策略筛选、显示跳过项），点击进程后在右侧查看详情并单独设置处理策略（关键保护 / 优先限制 / 普通）；顶部可选择写入目标配置文件（默认 `50-gui.toml`，也可选 `10-system.toml` 等任意已加载配置），每个配置文件独立读取/保存自己的进程规则，其他文件中的保护规则显示为“基础保护（只读）”并可一键切换目标编辑；另有自定义通配符规则与规则标签管理；保存仅提交进程策略，需管理员密码并热加载；
 - **保活策略**：独立页面配置全局保护等级预设与全部详细参数（采样/阈值、迟滞与分级释放、限制强度、`app.slice` 聚合预算、I/O 上限及开关），保存仅提交 `[survival]`，与进程等级互不干扰；
 - **配置文件**：列出并编辑守护进程加载的任意 `.toml` 配置文件（含新建与重新读取），保存经 pkexec + daemon 校验合并配置后原子写入，失败自动回滚；
 - **当前限制**：已施加的 cgroup 控制文件、当前值、原始值、offender、保护性上限、受保护 cgroup 名单；

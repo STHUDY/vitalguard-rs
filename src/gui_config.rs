@@ -53,6 +53,19 @@ pub struct GuiProtectionConfig {
     pub critical_processes: Vec<String>,
 }
 
+/// Process rules stored in one configuration file: critical protection list
+/// (`[protection].critical_processes`) and bulk "优先限制" patterns
+/// (`[[priority.rules]] class = "bulk"`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileProcessRules {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub critical_processes: Vec<String>,
+    #[serde(default)]
+    pub throttle_processes: Vec<String>,
+}
+
 /// Editable subset of `[survival]` persisted into the GUI-managed config file.
 /// Fields are optional so partial updates keep working and only present
 /// overrides are serialized into TOML.
@@ -349,6 +362,225 @@ pub fn save_protection_settings(
     }
     write_gui_file(path, &file)?;
     Ok(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Per-file process rules (critical_processes + bulk priority rules)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct ProcessRulesFragment {
+    #[serde(default)]
+    protection: ProtectionRulesFragment,
+    #[serde(default)]
+    priority: PriorityRulesFragment,
+}
+
+#[derive(Deserialize, Default)]
+struct ProtectionRulesFragment {
+    #[serde(default)]
+    critical_processes: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PriorityRulesFragment {
+    #[serde(default)]
+    rules: Vec<PriorityRuleFragment>,
+}
+
+#[derive(Deserialize, Default)]
+struct PriorityRuleFragment {
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    comm: Vec<String>,
+}
+
+/// Read process rules from one configuration file. Unknown sections/fields are
+/// ignored, and a missing file is treated as having no process rules.
+pub fn read_process_rules_from_path(path: &Path) -> Result<FileProcessRules, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let fragment: ProcessRulesFragment = if text.trim().is_empty() {
+        ProcessRulesFragment::default()
+    } else {
+        toml::from_str(&text).map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+    };
+    let mut throttle = Vec::new();
+    for rule in fragment.priority.rules {
+        if rule.class != "bulk" {
+            continue;
+        }
+        for pattern in rule.comm {
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && !throttle.iter().any(|p| p == trimmed) {
+                throttle.push(trimmed.to_string());
+            }
+        }
+    }
+    let mut critical = Vec::new();
+    for pattern in fragment.protection.critical_processes {
+        let trimmed = pattern.trim();
+        if !trimmed.is_empty() && !critical.iter().any(|p| p == trimmed) {
+            critical.push(trimmed.to_string());
+        }
+    }
+    Ok(FileProcessRules {
+        path: path.display().to_string(),
+        critical_processes: critical,
+        throttle_processes: throttle,
+    })
+}
+
+fn pretty_string_array(items: &[String]) -> toml_edit::Array {
+    let mut arr = toml_edit::Array::new();
+    if items.is_empty() {
+        return arr;
+    }
+    for item in items {
+        let mut value = toml_edit::Value::from(item.as_str());
+        value.decor_mut().set_prefix("\n  ");
+        value.decor_mut().set_suffix("");
+        arr.push_formatted(value);
+    }
+    arr.set_trailing_comma(true);
+    arr.set_trailing("\n");
+    arr
+}
+
+fn bulk_rule_table(pattern: &str) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    table.insert(
+        "class",
+        toml_edit::Item::Value(toml_edit::Value::from("bulk")),
+    );
+    let mut comm = toml_edit::Array::new();
+    comm.push(pattern);
+    table.insert(
+        "comm",
+        toml_edit::Item::Value(toml_edit::Value::Array(comm)),
+    );
+    table
+}
+
+fn bulk_rule_inline(pattern: &str) -> toml_edit::InlineTable {
+    let mut table = toml_edit::InlineTable::new();
+    table.insert("class", toml_edit::Value::from("bulk"));
+    let mut comm = toml_edit::Array::new();
+    comm.push(pattern);
+    table.insert("comm", toml_edit::Value::from(comm));
+    table
+}
+
+/// Rewrite the process rules of an arbitrary configuration file in place,
+/// preserving all other sections and top-level comments (using `toml_edit`).
+/// `critical_processes` replaces `[protection].critical_processes`;
+/// `throttle_processes` replaces only the `class = "bulk"` entries of
+/// `[[priority.rules]]` while keeping rules of other classes untouched.
+pub fn save_process_rules_in_file(
+    path: &Path,
+    critical_processes: &[String],
+    throttle_processes: &[String],
+) -> Result<(), String> {
+    let critical = validate_processes(critical_processes.iter().cloned())?;
+    let throttle = validate_processes(throttle_processes.iter().cloned())?;
+    if let Some(dup) = throttle.iter().find(|t| critical.contains(t)) {
+        return Err(format!(
+            "进程规则 `{dup}` 不能同时设为“关键保护”和“优先限制”"
+        ));
+    }
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = if existing.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        existing
+            .parse()
+            .map_err(|e| format!("TOML 解析失败（{}）: {e}", path.display()))?
+    };
+
+    {
+        let protection = doc
+            .entry("protection")
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        let table = protection
+            .as_table_mut()
+            .ok_or_else(|| "[protection] 必须是 TOML 表".to_string())?;
+        table.insert(
+            "critical_processes",
+            toml_edit::Item::Value(toml_edit::Value::Array(pretty_string_array(&critical))),
+        );
+    }
+
+    let remove_priority_table;
+    {
+        let priority = doc
+            .entry("priority")
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        let ptable = priority
+            .as_table_mut()
+            .ok_or_else(|| "[priority] 必须是 TOML 表".to_string())?;
+        let existing_rules = ptable.remove("rules");
+        let mut replacement: Option<toml_edit::Item> = None;
+        match existing_rules {
+            Some(toml_edit::Item::ArrayOfTables(mut aot)) => {
+                aot.retain(|t| t.get("class").and_then(|v| v.as_str()) != Some("bulk"));
+                for pattern in &throttle {
+                    aot.push(bulk_rule_table(pattern));
+                }
+                if !aot.is_empty() {
+                    replacement = Some(toml_edit::Item::ArrayOfTables(aot));
+                }
+            }
+            Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => {
+                let mut new_arr = toml_edit::Array::new();
+                for value in arr.iter() {
+                    if let Some(inline) = value.as_inline_table() {
+                        if inline.get("class").and_then(|v| v.as_str()) == Some("bulk") {
+                            continue;
+                        }
+                        new_arr.push(toml_edit::Value::InlineTable(inline.clone()));
+                    } else {
+                        new_arr.push(value.clone());
+                    }
+                }
+                for pattern in &throttle {
+                    new_arr.push(toml_edit::Value::InlineTable(bulk_rule_inline(pattern)));
+                }
+                if !new_arr.is_empty() {
+                    replacement = Some(toml_edit::Item::Value(toml_edit::Value::Array(new_arr)));
+                }
+            }
+            Some(_) => {
+                return Err(
+                    "priority.rules 必须是 [[priority.rules]] 表数组或内联表数组".to_string(),
+                );
+            }
+            None => {
+                if !throttle.is_empty() {
+                    let mut aot = toml_edit::ArrayOfTables::new();
+                    for pattern in &throttle {
+                        aot.push(bulk_rule_table(pattern));
+                    }
+                    replacement = Some(toml_edit::Item::ArrayOfTables(aot));
+                }
+            }
+        }
+        if let Some(item) = replacement {
+            ptable.insert("rules", item);
+        }
+        remove_priority_table = ptable.is_empty();
+    }
+    if remove_priority_table {
+        doc.remove("priority");
+    }
+    write_config_file_atomic(path, &doc.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +957,74 @@ mod tests {
         assert!(err.contains("不能同时"));
         assert_eq!(load_managed_processes(&path), vec!["critical-app"]);
         assert_eq!(load_managed_throttle_processes(&path), vec!["other"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn process_rules_edit_preserves_other_content_and_non_bulk_rules() {
+        let path = temp_path("rules");
+        let original = "# top comment\n[monitor]\ninterval_ms = 1500\n\n[protection]\ncritical_processes = [\n  \"old\",\n]\n\n[[priority.rules]]\nclass = \"bulk\"\ncomm = [\"old-bulk\"]\n\n[[priority.rules]]\nclass = \"interactive\"\ncomm = [\"keep-me\"]\n\n[survival]\nmax_offenders = 4\n";
+        fs::write(&path, original).unwrap();
+        save_process_rules_in_file(
+            &path,
+            &["new-a".to_string(), "new-b".to_string()],
+            &["heavy".to_string()],
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment"));
+        assert!(text.contains("interval_ms = 1500"));
+        assert!(text.contains("max_offenders = 4"));
+        assert!(text.contains("critical_processes = [\n  \"new-a\",\n  \"new-b\",\n]"));
+        let rules = read_process_rules_from_path(&path).unwrap();
+        assert_eq!(rules.critical_processes, vec!["new-a", "new-b"]);
+        assert_eq!(rules.throttle_processes, vec!["heavy"]);
+        // Non-bulk rules remain, previous bulk rule is replaced.
+        assert!(text.contains("keep-me"));
+        assert!(!text.contains("old-bulk"));
+        let parsed = crate::config::Config::load_files(std::slice::from_ref(&path)).unwrap();
+        assert!(
+            parsed
+                .priority
+                .rules
+                .iter()
+                .any(|r| r.class == "interactive" && r.comm == vec!["keep-me".to_string()])
+        );
+        assert!(
+            parsed
+                .priority
+                .rules
+                .iter()
+                .any(|r| r.class == "bulk" && r.comm == vec!["heavy".to_string()])
+        );
+
+        // Clearing bulk rules removes only bulk entries; saving from scratch works too.
+        save_process_rules_in_file(&path, &[], &[]).unwrap();
+        let rules = read_process_rules_from_path(&path).unwrap();
+        assert!(rules.critical_processes.is_empty());
+        assert!(rules.throttle_processes.is_empty());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("keep-me"));
+
+        // Conflict is rejected and the file is left unchanged.
+        let before = fs::read_to_string(&path).unwrap();
+        let err = save_process_rules_in_file(&path, &["same".to_string()], &["same".to_string()])
+            .unwrap_err();
+        assert!(err.contains("不能同时"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let fresh = temp_path("rules-new");
+        let _ = fs::remove_file(&fresh);
+        assert!(
+            read_process_rules_from_path(&fresh)
+                .unwrap()
+                .critical_processes
+                .is_empty()
+        );
+        save_process_rules_in_file(&fresh, &["app".to_string()], &[]).unwrap();
+        let parsed = crate::config::Config::load_files(std::slice::from_ref(&fresh)).unwrap();
+        assert_eq!(parsed.protection.critical_processes, vec!["app"]);
+        let _ = fs::remove_file(&fresh);
         let _ = fs::remove_file(&path);
     }
 

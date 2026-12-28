@@ -44,7 +44,7 @@ const C_VIOLET: Color = Color::from_rgb(0.66, 0.58, 0.92);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
-    Processes,
+    ProcessSettings,
     Strategy,
     Limits,
     ConfigFiles,
@@ -56,7 +56,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Overview => "总览",
-            Tab::Processes => "保活进程",
+            Tab::ProcessSettings => "进程设置",
             Tab::Strategy => "保活策略",
             Tab::Limits => "当前限制",
             Tab::ConfigFiles => "配置文件",
@@ -384,6 +384,7 @@ enum Message {
     SearchChanged(String),
     ShowSkipped(bool),
     ProcessFilterChanged(ProcessFilter),
+    SelectProcess(String),
     CustomChanged(String),
     AddCustom(ProcessLevel),
     SetProcessLevel { comm: String, level: ProcessLevel },
@@ -443,6 +444,7 @@ struct App {
     search: String,
     show_skipped: bool,
     process_filter: ProcessFilter,
+    selected_process: Option<String>,
     custom_pattern: String,
     selected: BTreeSet<String>,
     throttle_selected: BTreeSet<String>,
@@ -507,6 +509,7 @@ impl App {
             search: String::new(),
             show_skipped: false,
             process_filter: ProcessFilter::All,
+            selected_process: None,
             custom_pattern: String::new(),
             selected: BTreeSet::new(),
             throttle_selected: BTreeSet::new(),
@@ -772,7 +775,7 @@ impl App {
                         Message::HistoryLoaded,
                     ));
                 }
-                if self.tab == Tab::Processes
+                if self.tab == Tab::ProcessSettings
                     && !self.processes_inflight
                     && self.last_processes.elapsed() >= Duration::from_secs(10)
                 {
@@ -841,7 +844,7 @@ impl App {
                         Message::HistoryLoaded,
                     ));
                 }
-                if tab == Tab::Processes && !self.processes_inflight {
+                if tab == Tab::ProcessSettings && !self.processes_inflight {
                     self.processes_inflight = true;
                     self.last_processes = Instant::now();
                     tasks.push(Task::perform(
@@ -898,6 +901,14 @@ impl App {
                     Ok(list) => {
                         self.processes = list;
                         self.processes_error = None;
+                        let still_exists = self
+                            .selected_process
+                            .as_ref()
+                            .is_some_and(|comm| self.processes.iter().any(|p| &p.comm == comm));
+                        if !still_exists {
+                            self.selected_process =
+                                self.grouped_processes().first().map(|g| g.comm.clone());
+                        }
                     }
                     Err(e) => self.processes_error = Some(e),
                 }
@@ -913,6 +924,10 @@ impl App {
             }
             Message::ProcessFilterChanged(filter) => {
                 self.process_filter = filter;
+                Task::none()
+            }
+            Message::SelectProcess(comm) => {
+                self.selected_process = Some(comm);
                 Task::none()
             }
             Message::CustomChanged(value) => {
@@ -1429,7 +1444,7 @@ impl App {
     fn view(&self) -> El<'_> {
         let content: El<'_> = match self.tab {
             Tab::Overview => self.view_overview(),
-            Tab::Processes => self.view_processes(),
+            Tab::ProcessSettings => self.view_process_settings(),
             Tab::Strategy => self.view_strategy(),
             Tab::Limits => self.view_limits(),
             Tab::ConfigFiles => self.view_config_files(),
@@ -1510,7 +1525,7 @@ impl App {
 
         let tabs = row![
             self.nav_button(Tab::Overview),
-            self.nav_button(Tab::Processes),
+            self.nav_button(Tab::ProcessSettings),
             self.nav_button(Tab::Strategy),
             self.nav_button(Tab::Limits),
             self.nav_button(Tab::ConfigFiles),
@@ -2163,37 +2178,83 @@ impl App {
         col.into()
     }
 
-    fn view_processes(&self) -> El<'_> {
+    fn is_base_bulk(&self, comm: &str) -> bool {
+        self.processes
+            .iter()
+            .any(|p| p.comm == comm && p.priority_class == "bulk" && p.kind != "skip")
+    }
+
+    fn effective_level(&self, comm: &str) -> (String, Color) {
+        match self.level_of(comm) {
+            ProcessLevel::BaseCritical => ("基础保护".to_string(), C_GREEN),
+            ProcessLevel::Critical => ("关键保护".to_string(), C_CYAN),
+            ProcessLevel::Throttle => ("优先限制".to_string(), C_AMBER),
+            ProcessLevel::Normal => {
+                if self.is_base_bulk(comm) {
+                    ("优先限制·基础".to_string(), C_AMBER)
+                } else {
+                    ("普通".to_string(), C_MUTED_2)
+                }
+            }
+        }
+    }
+
+    fn view_process_settings(&self) -> El<'_> {
         let Some(status) = &self.status else {
             return self.empty_status_view(
                 "暂无守护进程状态",
-                "启动 vitalguard-rs 服务后，这里会显示运行中的进程，并可为任意程序单独设置保活等级。",
+                "启动 vitalguard-rs 服务后，这里会显示运行中的进程，并可为任意程序单独配置处理策略。",
             );
         };
+        let all_groups = self.grouped_processes();
+        let crit_effective = all_groups
+            .iter()
+            .filter(|g| self.process_matches_filter(&g.comm, ProcessFilter::Critical))
+            .count();
+        let throttle_effective = all_groups
+            .iter()
+            .filter(|g| self.process_matches_filter(&g.comm, ProcessFilter::Throttle))
+            .count();
+        let normal_effective = all_groups
+            .len()
+            .saturating_sub(crit_effective + throttle_effective);
+        let selected_group = self
+            .selected_process
+            .as_deref()
+            .and_then(|comm| all_groups.iter().find(|g| g.comm == comm));
+
         let mut col = column![].spacing(14).width(Fill);
 
+        // Page header
         col = col.push(
             container(
                 row![
                     column![
-                        text("KEEPALIVE PROCESS LEVELS").size(11).color(C_CYAN),
-                        text("保活进程等级").size(21).color(C_TEXT),
-                        text("为任意程序单独设置保活等级：点选每个程序右侧的等级按钮即可；修改只影响 GUI 配置文件，不会删除基础配置中的规则。")
+                        text("PROCESS SETTINGS").size(11).color(C_CYAN),
+                        text("进程设置").size(21).color(C_TEXT),
+                        text("查看运行中的全部进程，并从左侧选择一个程序，在右侧单独设置它的处理策略。基础配置中的保护规则只读展示，不会被 GUI 修改或删除。")
                             .size(12)
                             .color(C_MUTED),
                     ]
                     .spacing(4)
                     .width(Fill),
                     column![
-                        text(format!("关键保护 {} · 优先限制 {}", self.selected.len(), self.throttle_selected.len()))
-                            .size(12)
-                            .color(C_TEXT),
-                        text(format!("保存目标 {}", status.daemon.gui_config_path))
-                            .size(11)
-                            .color(C_MUTED_2)
-                            .font(Font::MONOSPACE),
+                        row![
+                            badge(&format!("关键 {crit_effective}"), C_CYAN),
+                            badge(&format!("优先限制 {throttle_effective}"), C_AMBER),
+                            badge(&format!("普通 {normal_effective}"), C_MUTED),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(format!(
+                            "已保存的 GUI 规则：关键保护 {} · 优先限制 {}",
+                            self.selected.len(),
+                            self.throttle_selected.len()
+                        ))
+                        .size(11)
+                        .color(C_MUTED_2),
                     ]
-                    .spacing(4)
+                    .spacing(6)
                     .align_x(Alignment::End),
                 ]
                 .spacing(18)
@@ -2202,26 +2263,6 @@ impl App {
             .padding([18, 20])
             .width(Fill)
             .style(|_| hero_style(false)),
-        );
-
-        col = col.push(
-            container(
-                row![
-                    legend_dot(C_CYAN, "关键保护：永不被限制，压力时获得 CPU 权重/内存保底"),
-                    hgap(10.0),
-                    legend_dot(C_AMBER, "优先限制：压力出现时优先成为限制对象"),
-                    hgap(10.0),
-                    legend_dot(C_MUTED, "普通：跟随全局保活策略按负载入选"),
-                    hfill(),
-                    legend_dot(C_GREEN, "基础保护：来自基础配置，只读"),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Fill),
-            )
-            .padding([10, 13])
-            .width(Fill)
-            .style(|_| notice_style(C_CYAN)),
         );
 
         if let Some(feedback) = &self.feedback {
@@ -2238,12 +2279,12 @@ impl App {
             );
         }
 
-        // Sticky save bar: always visible at the top of the page.
+        // Sticky save bar
         col = col.push(card(
             row![
                 column![
                     row![
-                        text("当前设置").size(12).color(C_TEXT),
+                        text("保存进程策略").size(12).color(C_TEXT),
                         if self.dirty {
                             badge("有未保存修改", C_AMBER)
                         } else {
@@ -2252,9 +2293,12 @@ impl App {
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    text("保存时通过 pkexec 请求管理员授权，由 root 守护进程校验并写入后热加载。")
-                        .size(11)
-                        .color(C_MUTED_2),
+                    text(format!(
+                        "保存时通过 pkexec 管理员认证，由 root 守护进程校验并写入 {} 后热加载。",
+                        status.daemon.gui_config_path
+                    ))
+                    .size(11)
+                    .color(C_MUTED_2),
                 ]
                 .spacing(3)
                 .width(Fill),
@@ -2270,7 +2314,7 @@ impl App {
                     text(if self.saving {
                         "认证/保存中…"
                     } else {
-                        "保存进程等级（需管理员密码）"
+                        "保存进程设置（需管理员密码）"
                     })
                     .size(12)
                     .color(Color::from_rgb(0.06, 0.08, 0.08)),
@@ -2288,272 +2332,448 @@ impl App {
             .width(Fill),
         ));
 
-        // Managed rules summary, separated by level.
-        let mut managed_col = column![].spacing(6).width(Fill);
-        managed_col = managed_col.push(
-            row![
-                text("已在 GUI 中设置的规则").size(13).color(C_TEXT),
-                text("点击 × 可移除规则；支持 * 与 ? 通配符")
-                    .size(11)
-                    .color(C_MUTED_2),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
-        for (level, set) in [
-            (ProcessLevel::Critical, &self.selected),
-            (ProcessLevel::Throttle, &self.throttle_selected),
-        ] {
-            let mut chips: Vec<El<'_>> = Vec::new();
-            for pattern in set {
-                chips.push(
-                    button(
-                        row![
-                            text(pattern.clone())
-                                .size(11)
-                                .color(level.tone())
-                                .font(Font::MONOSPACE),
-                            text(" ×").size(12).color(C_MUTED),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([3, 8])
-                    .style(chip_button)
-                    .on_press(Message::RemoveSelected(pattern.clone()))
-                    .into(),
-                );
-            }
-            let chips_el: El<'_> = if chips.is_empty() {
-                text("暂无").size(11.5).color(C_MUTED_2).into()
-            } else {
-                scrollable(row(chips).spacing(6).wrap())
-                    .height(Length::Fixed(34.0))
-                    .width(Fill)
-                    .into()
-            };
-            managed_col = managed_col.push(
-                row![
-                    container(badge(level.label(), level.tone())).width(Length::Fixed(78.0)),
-                    chips_el,
+        // Strategy legend: 3 compact columns
+        let legend_cards: Vec<El<'_>> = [
+            ProcessLevel::Critical,
+            ProcessLevel::Throttle,
+            ProcessLevel::Normal,
+        ]
+        .into_iter()
+        .map(|level| {
+            container(
+                column![
+                    row![
+                        badge(level.label(), level.tone()),
+                        text(match level {
+                            ProcessLevel::Critical => "最高保障",
+                            ProcessLevel::Throttle => "优先减压",
+                            _ => "默认策略",
+                        })
+                        .size(10.5)
+                        .color(C_MUTED_2),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(level_description(level)).size(11).color(C_MUTED),
+                ]
+                .spacing(5)
+                .width(Fill),
+            )
+            .padding([9, 11])
+            .width(Length::FillPortion(1))
+            .style(row_box_style)
+            .into()
+        })
+        .collect();
+        col = col.push(
+            container(
+                column![
+                    text("策略说明").size(12.5).color(C_CYAN),
+                    row(legend_cards)
+                        .spacing(10)
+                        .align_y(Alignment::Start)
+                        .width(Fill),
                 ]
                 .spacing(8)
-                .align_y(Alignment::Center)
                 .width(Fill),
-            );
-        }
-        managed_col = managed_col.push(space::vertical().height(2));
-        managed_col = managed_col.push(
-            row![
-                text_input(
-                    "添加自定义规则（支持 * 和 ?，例如 kwin_* 或 steam）",
-                    &self.custom_pattern
-                )
-                .on_input(Message::CustomChanged)
-                .on_submit(Message::AddCustom(ProcessLevel::Critical))
-                .padding([8, 10])
-                .size(12)
-                .width(Fill),
-                button(text("加为关键保护").size(12).color(C_CYAN))
-                    .padding([8, 12])
-                    .style(secondary_button)
-                    .on_press(Message::AddCustom(ProcessLevel::Critical)),
-                button(text("加为优先限制").size(12).color(C_AMBER))
-                    .padding([8, 12])
-                    .style(secondary_button)
-                    .on_press(Message::AddCustom(ProcessLevel::Throttle)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            )
+            .padding([10, 12])
+            .width(Fill)
+            .style(row_box_style),
         );
-        col = col.push(card(managed_col));
 
-        // Process list card
-        let all_groups = self.grouped_processes();
-        let filter_count = |filter: ProcessFilter| -> usize {
-            all_groups
-                .iter()
-                .filter(|g| self.process_matches_filter(&g.comm, filter))
-                .count()
-        };
+        // Main master-detail area
         let mut filter_buttons: Vec<El<'_>> = Vec::new();
         for filter in ProcessFilter::ALL {
             let active = self.process_filter == filter;
+            let count = all_groups
+                .iter()
+                .filter(|g| self.process_matches_filter(&g.comm, filter))
+                .count();
             filter_buttons.push(
                 button(
-                    text(format!("{} {}", filter.label(), filter_count(filter)))
+                    text(format!("{} {count}", filter.label()))
                         .size(11.5)
                         .color(if active { C_TEXT } else { C_MUTED }),
                 )
-                .padding([5, 10])
+                .padding([5, 9])
                 .style(move |theme, status| range_button_style(theme, status, active))
                 .on_press(Message::ProcessFilterChanged(filter))
                 .into(),
             );
         }
-        let mut proc_col = column![
+        let groups: Vec<&ProcessGroup> = all_groups
+            .iter()
+            .filter(|g| self.process_matches_filter(&g.comm, self.process_filter))
+            .collect();
+
+        let mut list_col = column![
             row![
                 column![
-                    text(format!("运行中的进程 · {}", self.processes.len()))
-                        .size(14)
-                        .color(C_TEXT),
-                    text("按进程名（comm）聚合；每个程序右侧可直接点选保活等级")
-                        .size(11.5)
-                        .color(C_MUTED_2),
+                    text("进程列表").size(14).color(C_TEXT),
+                    text(format!(
+                        "共 {} 个进程组 · 当前显示 {} 个",
+                        all_groups.len(),
+                        groups.len()
+                    ))
+                    .size(11)
+                    .color(C_MUTED_2),
                 ]
-                .spacing(3)
+                .spacing(2)
                 .width(Fill),
                 checkbox(self.show_skipped)
                     .label("显示跳过项")
                     .on_toggle(Message::ShowSkipped)
                     .size(14)
                     .text_size(12),
-                text_input("搜索进程名 / 可执行文件 / cgroup", &self.search)
-                    .on_input(Message::SearchChanged)
-                    .padding([8, 10])
-                    .size(12)
-                    .width(Length::Fixed(240.0)),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center)
             .width(Fill),
+            text_input("搜索进程名 / 可执行文件 / cgroup", &self.search)
+                .on_input(Message::SearchChanged)
+                .padding([8, 10])
+                .size(12)
+                .width(Fill),
             row(filter_buttons).spacing(6).align_y(Alignment::Center),
-            space::vertical().height(4),
+            space::vertical().height(2),
         ]
         .spacing(8)
         .width(Fill);
 
-        let groups: Vec<ProcessGroup> = all_groups
-            .into_iter()
-            .filter(|g| self.process_matches_filter(&g.comm, self.process_filter))
-            .collect();
-
         if let Some(err) = &self.processes_error {
-            proc_col = proc_col.push(text(err.clone()).size(12).color(C_RED));
+            list_col = list_col.push(text(err.clone()).size(12).color(C_RED));
         } else if self.processes.is_empty() {
-            proc_col = proc_col.push(
+            list_col = list_col.push(
                 text("守护进程尚未返回进程列表；请确认 vitalguard-rs 正在运行并已更新到当前版本。")
                     .size(12)
                     .color(C_MUTED_2),
             );
+        } else if groups.is_empty() {
+            list_col = list_col.push(
+                text("没有匹配当前搜索或筛选条件的进程")
+                    .size(12)
+                    .color(C_MUTED_2),
+            );
         } else {
-            proc_col = proc_col.push(table_header(vec![
-                ("保活等级（可单独设置）", 34),
-                ("进程名 (comm)", 18),
-                ("可执行文件", 16),
-                ("数量", 6),
-                ("所在 cgroup", 26),
-            ]));
-            if groups.is_empty() {
-                proc_col =
-                    proc_col.push(text("没有匹配当前筛选条件的进程").size(12).color(C_MUTED_2));
-            } else {
-                let mut rows_col = column![].spacing(0).width(Fill);
-                for group in groups {
-                    let level = self.level_of(&group.comm);
-                    let comm = group.comm.clone();
-                    let level_control: El<'_> = if level == ProcessLevel::BaseCritical {
+            let mut rows_col = column![].spacing(5).width(Fill);
+            for group in &groups {
+                let comm = group.comm.clone();
+                let selected = self.selected_process.as_deref() == Some(comm.as_str());
+                let level = self.level_of(&comm);
+                let (eff_label, eff_tone) = self.effective_level(&comm);
+                let second_line = format!(
+                    "{} · ×{} · {}",
+                    truncate(&exe_basename(group.exe.as_deref()), 24),
+                    group.count,
+                    short_cgroup(&group.cgroups[0])
+                );
+                let content = row![
+                    column![
+                        text(truncate(&comm, 28))
+                            .size(12.5)
+                            .color(if selected { C_TEXT } else { C_CYAN })
+                            .font(Font::MONOSPACE),
+                        text(truncate(&second_line, 46)).size(10.5).color(C_MUTED_2),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    container(badge(&eff_label, eff_tone)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Fill);
+                rows_col = rows_col.push(
+                    button(content)
+                        .padding([7, 10])
+                        .width(Fill)
+                        .style(move |theme, status| {
+                            process_row_button_style(theme, status, selected, level.tone())
+                        })
+                        .on_press(Message::SelectProcess(comm)),
+                );
+            }
+            list_col = list_col.push(
+                scrollable(rows_col)
+                    .height(Length::Fixed(456.0))
+                    .width(Fill),
+            );
+        }
+        list_col = list_col.push(
+            text("点击进程可在右侧单独设置策略；仅影响 GUI 配置文件，不会修改基础配置文件。")
+                .size(10.5)
+                .color(C_MUTED_2),
+        );
+
+        // Right column: detail + custom/managed rules
+        let mut detail_col = column![].spacing(9).width(Fill);
+        detail_col = detail_col.push(text("进程策略").size(14).color(C_TEXT));
+        if let Some(group) = selected_group {
+            let comm = group.comm.clone();
+            let level = self.level_of(&comm);
+            let (eff_label, eff_tone) = self.effective_level(&comm);
+            detail_col = detail_col.push(
+                container(
+                    column![
                         row![
-                            badge("基础保护", C_GREEN),
-                            text("基础配置只读").size(10.5).color(C_MUTED_2),
+                            text(truncate(&comm, 28))
+                                .size(14)
+                                .color(C_TEXT)
+                                .font(Font::MONOSPACE),
+                            hfill(),
+                            container(badge(&eff_label, eff_tone)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Fill),
+                        text(format!(
+                            "{} · 进程数 {}",
+                            truncate(&exe_basename(group.exe.as_deref()), 36),
+                            group.count
+                        ))
+                        .size(11)
+                        .color(C_MUTED),
+                        text(truncate(&group.cgroups[0], 72))
+                            .size(10.5)
+                            .color(C_MUTED_2)
+                            .font(Font::MONOSPACE),
+                    ]
+                    .spacing(4)
+                    .width(Fill),
+                )
+                .padding([10, 12])
+                .width(Fill)
+                .style(row_box_style),
+            );
+            if level == ProcessLevel::BaseCritical {
+                detail_col = detail_col.push(
+                    container(
+                        column![
+                            text("该程序由基础配置文件保护（只读），GUI 不能取消或降级。")
+                                .size(12)
+                                .color(C_GREEN),
+                            text("如需调整，请到“配置文件”页编辑对应 TOML 文件。")
+                                .size(11)
+                                .color(C_MUTED),
+                            button(text("前往配置文件页").size(11.5).color(C_TEXT))
+                                .padding([6, 10])
+                                .style(secondary_button)
+                                .on_press(Message::Tab(Tab::ConfigFiles)),
                         ]
                         .spacing(6)
-                        .align_y(Alignment::Center)
-                        .into()
-                    } else {
-                        let mut btns: Vec<El<'_>> = Vec::new();
-                        for option in ProcessLevel::SELECTABLE {
-                            let active = level == option;
-                            let comm_for_click = comm.clone();
-                            btns.push(
-                                button(text(option.label()).size(10.5).color(if active {
-                                    C_TEXT
-                                } else {
-                                    C_MUTED
-                                }))
-                                .padding([3, 7])
-                                .style(move |theme, status| {
-                                    level_button_style(theme, status, active, option.tone())
-                                })
-                                .on_press(Message::SetProcessLevel {
-                                    comm: comm_for_click.clone(),
-                                    level: option,
-                                })
-                                .into(),
-                            );
-                        }
-                        row(btns).spacing(4).align_y(Alignment::Center).into()
-                    };
-                    rows_col = rows_col.push(
-                        container(
-                            row![
-                                container(level_control).width(Length::FillPortion(34)),
-                                text(truncate(&group.comm, 24))
-                                    .size(12)
-                                    .color(level.tone())
-                                    .font(Font::MONOSPACE)
-                                    .width(Length::FillPortion(18)),
-                                text(truncate(&exe_basename(group.exe.as_deref()), 26))
-                                    .size(11.5)
-                                    .color(C_MUTED)
-                                    .width(Length::FillPortion(16)),
-                                text(group.count.to_string())
-                                    .size(11.5)
-                                    .color(C_MUTED_2)
-                                    .width(Length::FillPortion(6)),
-                                text(short_cgroup(&group.cgroups[0]))
-                                    .size(11)
-                                    .color(C_MUTED_2)
-                                    .font(Font::MONOSPACE)
-                                    .width(Length::FillPortion(26)),
+                        .align_x(Alignment::Start),
+                    )
+                    .padding([10, 12])
+                    .width(Fill)
+                    .style(|_| notice_style(C_GREEN)),
+                );
+            } else {
+                for option in ProcessLevel::SELECTABLE {
+                    let active = level == option;
+                    let comm_for_click = comm.clone();
+                    detail_col = detail_col.push(
+                        button(
+                            column![
+                                row![
+                                    badge(option.label(), option.tone()),
+                                    hfill(),
+                                    if active {
+                                        badge("当前选择", C_GREEN)
+                                    } else {
+                                        space::horizontal().width(0).into()
+                                    },
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .width(Fill),
+                                text(level_description(option)).size(11).color(C_MUTED),
                             ]
-                            .align_y(Alignment::Center)
-                            .spacing(6)
+                            .spacing(5)
                             .width(Fill),
                         )
-                        .padding([6, 10])
+                        .padding([10, 12])
                         .width(Fill)
-                        .style(move |theme| {
-                            if level != ProcessLevel::Normal {
-                                row_selected_style()
-                            } else {
-                                row_box_style(theme)
-                            }
+                        .style(move |theme, status| {
+                            level_option_style(theme, status, active, option.tone())
+                        })
+                        .on_press(Message::SetProcessLevel {
+                            comm: comm_for_click,
+                            level: option,
                         }),
                     );
                 }
-                proc_col = proc_col.push(
-                    scrollable(rows_col)
-                        .height(Length::Fixed(430.0))
-                        .width(Fill),
+                detail_col = detail_col.push(
+                    text("选择后立即计入待保存修改，点击页面顶部“保存进程设置”完成管理员认证与热加载。")
+                        .size(10.5)
+                        .color(C_MUTED_2),
+                );
+            }
+        } else {
+            detail_col = detail_col.push(
+                container(
+                    column![
+                        text("请从左侧进程列表选择一个进程").size(12.5).color(C_TEXT),
+                        text("选中后可以查看进程详情，并单独设置它的处理策略（关键保护 / 优先限制 / 普通）。")
+                            .size(11)
+                            .color(C_MUTED),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 12])
+                .width(Fill)
+                .style(row_box_style),
+            );
+        }
+
+        // Custom rule + managed rules summary card (right column bottom)
+        let mut manage_col = column![].spacing(8).width(Fill);
+        manage_col = manage_col.push(
+            column![
+                text("自定义规则").size(13).color(C_TEXT),
+                text("支持 * 与 ? 通配符，例如 kwin_*、steam 或 /usr/bin/my-app")
+                    .size(10.5)
+                    .color(C_MUTED_2),
+                text_input("输入进程名或匹配规则", &self.custom_pattern)
+                    .on_input(Message::CustomChanged)
+                    .on_submit(Message::AddCustom(ProcessLevel::Critical))
+                    .padding([8, 10])
+                    .size(12)
+                    .width(Fill),
+                row![
+                    button(text("加为关键保护").size(11.5).color(C_CYAN))
+                        .padding([7, 11])
+                        .style(secondary_button)
+                        .on_press(Message::AddCustom(ProcessLevel::Critical)),
+                    button(text("加为优先限制").size(11.5).color(C_AMBER))
+                        .padding([7, 11])
+                        .style(secondary_button)
+                        .on_press(Message::AddCustom(ProcessLevel::Throttle)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5)
+            .width(Fill),
+        );
+        manage_col = manage_col.push(rule::horizontal(1));
+        manage_col = manage_col.push(
+            row![
+                text(format!(
+                    "已保存的 GUI 规则 · 关键 {} / 优先限制 {}",
+                    self.selected.len(),
+                    self.throttle_selected.len()
+                ))
+                .size(12)
+                .color(C_TEXT),
+                hfill(),
+                if self.dirty {
+                    badge("保存后生效", C_AMBER)
+                } else {
+                    badge("已生效", C_GREEN)
+                },
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        );
+        if self.selected.is_empty() && self.throttle_selected.is_empty() {
+            manage_col = manage_col.push(
+                text("暂无 GUI 单独规则；所有进程使用基础配置或普通策略。")
+                    .size(11)
+                    .color(C_MUTED_2),
+            );
+        } else {
+            for (level, set) in [
+                (ProcessLevel::Critical, &self.selected),
+                (ProcessLevel::Throttle, &self.throttle_selected),
+            ] {
+                if set.is_empty() {
+                    continue;
+                }
+                let mut chips: Vec<El<'_>> = Vec::new();
+                for pattern in set {
+                    chips.push(
+                        button(
+                            row![
+                                text(pattern.clone())
+                                    .size(10.5)
+                                    .color(level.tone())
+                                    .font(Font::MONOSPACE),
+                                text(" ×").size(11).color(C_MUTED),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([3, 7])
+                        .style(chip_button)
+                        .on_press(Message::RemoveSelected(pattern.clone()))
+                        .into(),
+                    );
+                }
+                manage_col = manage_col.push(
+                    row![
+                        container(badge(level.label(), level.tone())).width(Length::Fixed(72.0)),
+                        scrollable(row(chips).spacing(5).wrap())
+                            .height(Length::Fixed(34.0))
+                            .width(Fill),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Fill),
                 );
             }
         }
-        col = col.push(card(proc_col));
+        manage_col = manage_col.push(
+            text("点击规则后的 × 仅移除 GUI 中的设置；基础配置文件中的规则不受影响。")
+                .size(10.5)
+                .color(C_MUTED_2),
+        );
 
-        // Base rules read-only
+        let right_col = column![card(detail_col), card(manage_col)]
+            .spacing(14)
+            .width(Length::FillPortion(42));
+        let left_col = column![card(list_col)]
+            .spacing(14)
+            .width(Length::FillPortion(58));
+        col = col.push(
+            row![left_col, right_col]
+                .spacing(14)
+                .align_y(Alignment::Start)
+                .width(Fill),
+        );
+
+        // Base rules read-only footer
         let base_patterns = self.base_critical_patterns();
         let mut base_col = column![
-            text(format!("基础配置中的保护规则（只读） · {}", base_patterns.len()))
-                .size(13)
-                .color(C_TEXT),
-            text("来自基础配置文件（如 10-system.toml、20-desktop.toml）；如需调整请到“配置文件”页编辑对应文件")
-                .size(11.5)
+            row![
+                text(format!("基础配置保护规则（只读） · {}", base_patterns.len()))
+                    .size(12.5)
+                    .color(C_TEXT),
+                hfill(),
+                button(text("编辑配置文件").size(11.5).color(C_TEXT))
+                    .padding([5, 10])
+                    .style(secondary_button)
+                    .on_press(Message::Tab(Tab::ConfigFiles)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill),
+            text("来自基础配置文件（如 10-system.toml、20-desktop.toml），在列表中显示为“基础保护”，GUI 保存不会覆盖或删除这些规则。")
+                .size(11)
                 .color(C_MUTED_2),
-            space::vertical().height(4),
         ]
         .spacing(4)
         .width(Fill);
         if base_patterns.is_empty() {
-            base_col = base_col.push(text("没有额外的只读基础规则").size(12).color(C_MUTED_2));
+            base_col = base_col.push(text("没有额外的只读基础规则").size(11.5).color(C_MUTED_2));
         } else {
             base_col = base_col.push(
                 container(
                     text(truncate(&base_patterns.join("   ·   "), 160))
-                        .size(11.5)
+                        .size(11)
                         .color(C_MUTED)
                         .font(Font::MONOSPACE),
                 )
-                .padding(10)
+                .padding(9)
                 .width(Fill)
                 .style(row_box_style),
             );
@@ -2564,13 +2784,17 @@ impl App {
 
     fn process_matches_filter(&self, comm: &str, filter: ProcessFilter) -> bool {
         let level = self.level_of(comm);
+        let base_bulk = self.is_base_bulk(comm);
         match filter {
             ProcessFilter::All => true,
             ProcessFilter::Critical => {
                 matches!(level, ProcessLevel::Critical | ProcessLevel::BaseCritical)
             }
-            ProcessFilter::Throttle => level == ProcessLevel::Throttle,
-            ProcessFilter::Normal => level == ProcessLevel::Normal,
+            ProcessFilter::Throttle => {
+                level == ProcessLevel::Throttle
+                    || (matches!(level, ProcessLevel::Normal) && base_bulk)
+            }
+            ProcessFilter::Normal => matches!(level, ProcessLevel::Normal) && !base_bulk,
         }
     }
 
@@ -2628,7 +2852,7 @@ impl App {
                     column![
                         text("KEEPALIVE STRATEGY").size(11).color(C_CYAN),
                         text("全局保活策略").size(21).color(C_TEXT),
-                        text("全局保护等级只决定默认触发阈值、释放迟滞与限制强度；单个程序的保活等级在“保活进程”页单独设置。")
+                        text("全局保护等级只决定默认触发阈值、释放迟滞与限制强度；单个程序的策略在“进程设置”页单独设置。")
                             .size(12)
                             .color(C_MUTED),
                     ]
@@ -3937,6 +4161,15 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn level_description(level: ProcessLevel) -> &'static str {
+    match level {
+        ProcessLevel::Critical => "永不被限制；资源紧张时提升 CPU 权重与内存保底",
+        ProcessLevel::Throttle => "标记为 bulk 低优先级；压力出现时优先成为限制对象",
+        ProcessLevel::Normal => "不添加 GUI 规则；跟随全局策略按负载自然入选",
+        ProcessLevel::BaseCritical => "来自基础配置文件的保护规则，在 GUI 中只读",
+    }
+}
+
 fn is_gui_config(path: &str, gui_path: &str) -> bool {
     !gui_path.is_empty() && path == gui_path
 }
@@ -3968,10 +4201,6 @@ fn file_tone(file: &str) -> Color {
 }
 
 // ---------- UI helpers ----------
-
-fn hgap<'a>(width: f32) -> El<'a> {
-    space::horizontal().width(width).into()
-}
 
 fn hfill<'a>() -> El<'a> {
     container(space::horizontal()).width(Fill).into()
@@ -4079,18 +4308,6 @@ fn row_box_style(_theme: &Theme) -> container::Style {
         background: Some(Color::from_rgba(0.58, 0.64, 0.72, 0.05).into()),
         border: Border {
             color: Color::from_rgba(0.58, 0.64, 0.72, 0.1),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn row_selected_style() -> container::Style {
-    container::Style {
-        background: Some(Color::from_rgba(0.30, 0.78, 0.74, 0.09).into()),
-        border: Border {
-            color: Color::from_rgba(0.30, 0.78, 0.74, 0.22),
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -4208,7 +4425,41 @@ fn chip_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-fn level_button_style(
+fn process_row_button_style(
+    _theme: &Theme,
+    status: button::Status,
+    selected: bool,
+    tone: Color,
+) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(
+            if selected {
+                Color::from_rgba(0.30, 0.78, 0.74, 0.11)
+            } else if hovered {
+                Color::from_rgba(0.58, 0.64, 0.72, 0.10)
+            } else {
+                Color::from_rgba(0.12, 0.125, 0.135, 0.65)
+            }
+            .into(),
+        ),
+        text_color: C_TEXT,
+        border: Border {
+            color: if selected {
+                Color { a: 0.55, ..tone }
+            } else if hovered {
+                Color::from_rgba(0.58, 0.64, 0.72, 0.25)
+            } else {
+                C_BORDER
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn level_option_style(
     _theme: &Theme,
     status: button::Status,
     active: bool,
@@ -4218,23 +4469,25 @@ fn level_button_style(
     button::Style {
         background: Some(
             if active {
-                Color { a: 0.22, ..tone }
+                Color { a: 0.16, ..tone }
             } else if hovered {
-                Color::from_rgba(0.58, 0.64, 0.72, 0.12)
+                Color::from_rgba(0.58, 0.64, 0.72, 0.10)
             } else {
-                Color::from_rgba(0.12, 0.125, 0.135, 0.85)
+                Color::from_rgba(0.12, 0.125, 0.135, 0.65)
             }
             .into(),
         ),
-        text_color: if active { C_TEXT } else { C_MUTED },
+        text_color: C_TEXT,
         border: Border {
             color: if active {
                 Color { a: 0.55, ..tone }
+            } else if hovered {
+                Color::from_rgba(0.58, 0.64, 0.72, 0.25)
             } else {
                 C_BORDER
             },
             width: 1.0,
-            radius: 7.0.into(),
+            radius: 9.0.into(),
         },
         ..Default::default()
     }

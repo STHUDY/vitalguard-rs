@@ -9,6 +9,31 @@ export interface RuntimeStatus {
   protected_limits: ProtectedLimitStatus[];
   offenders: OffenderStatus[];
   applied_limits: AppliedLimitStatus[];
+  configured_processes: string[];
+  managed_processes: string[];
+}
+
+export interface ProcessInfoStatus {
+  pid: number;
+  comm: string;
+  exe: string | null;
+  uid: number;
+  cgroup: string;
+  kind: "critical" | "throttle_group" | "isolate_pid" | "skip" | string;
+}
+
+export interface ProcessesEnvelope {
+  path: string;
+  exists: boolean;
+  processes: ProcessInfoStatus[];
+  error: string | null;
+}
+
+export interface MutationEnvelope {
+  path: string;
+  ok: boolean;
+  message: string | null;
+  error: string | null;
 }
 
 export interface DaemonStatus {
@@ -17,6 +42,7 @@ export interface DaemonStatus {
   dry_run: boolean;
   interval_ms: number;
   socket: string;
+  gui_config_path: string;
   config_files: string[];
 }
 

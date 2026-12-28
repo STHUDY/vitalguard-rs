@@ -3,29 +3,33 @@
   import Overview from "./lib/Overview.svelte";
   import Limits from "./lib/Limits.svelte";
   import History from "./lib/History.svelte";
-  import { fetchHistory, fetchStatus } from "./lib/api";
+  import Processes from "./lib/Processes.svelte";
+  import { fetchHistory, fetchProcesses, fetchStatus } from "./lib/api";
   import { formatClock, formatRelative } from "./lib/format";
   import type {
     HistoryEnvelope,
     HistoryEvent,
     HistoryRecord,
+    ProcessInfoStatus,
     RuntimeStatus,
     StatusEnvelope,
   } from "./lib/types";
 
-  type Tab = "overview" | "limits" | "history";
+  type Tab = "overview" | "limits" | "processes" | "history";
 
   let tab: Tab = "overview";
   let statusEnvelope: StatusEnvelope | null = null;
   let historyEnvelope: HistoryEnvelope | null = null;
   let status: RuntimeStatus | null = null;
   let history: HistoryRecord[] = [];
+  let processes: ProcessInfoStatus[] = [];
   let now = Date.now();
   let loading = true;
   let refreshing = false;
 
   let statusTimer: number | undefined;
   let historyTimer: number | undefined;
+  let processTimer: number | undefined;
   let clockTimer: number | undefined;
 
   async function refreshStatus() {
@@ -40,11 +44,16 @@
     history = result.records;
   }
 
+  async function refreshProcesses() {
+    const result = await fetchProcesses();
+    processes = result.processes;
+  }
+
   async function refreshAll() {
     if (refreshing) return;
     refreshing = true;
     try {
-      await Promise.all([refreshStatus(), refreshHistory()]);
+      await Promise.all([refreshStatus(), refreshHistory(), refreshProcesses()]);
     } finally {
       refreshing = false;
       loading = false;
@@ -55,10 +64,12 @@
     refreshAll();
     statusTimer = window.setInterval(refreshStatus, 1000);
     historyTimer = window.setInterval(refreshHistory, 5000);
+    processTimer = window.setInterval(refreshProcesses, 5000);
     clockTimer = window.setInterval(() => (now = Date.now()), 1000);
     return () => {
       window.clearInterval(statusTimer);
       window.clearInterval(historyTimer);
+      window.clearInterval(processTimer);
       window.clearInterval(clockTimer);
     };
   });
@@ -75,17 +86,26 @@
   const tabs: { id: Tab; label: string; hint: string }[] = [
     { id: "overview", label: "总览", hint: "保活状态与系统压力" },
     { id: "limits", label: "当前限制", hint: "已施加的 cgroup 限制" },
+    { id: "processes", label: "保活进程", hint: "选择要保护的进程" },
     { id: "history", label: "历史记录", hint: "事件时间线与趋势" },
   ];
 
   $: pageTitle =
-    tab === "overview" ? "运行总览" : tab === "limits" ? "当前限制" : "历史记录";
+    tab === "overview"
+      ? "运行总览"
+      : tab === "limits"
+        ? "当前限制"
+        : tab === "processes"
+          ? "保活进程"
+          : "历史记录";
   $: pageSubtitle =
     tab === "overview"
       ? "实时观察系统压力与保活状态"
       : tab === "limits"
         ? "查看保活模式实际写入的资源限制"
-        : "回顾触发事件与资源压力变化";
+        : tab === "processes"
+          ? "配置并选择需要保护的关键进程（由 daemon 写入系统配置）"
+          : "回顾触发事件与资源压力变化";
 </script>
 
 <div class="app-shell">
@@ -123,6 +143,11 @@
                 <path d="M4 7h10M18 7h2M4 17h2M10 17h10" />
                 <circle cx="16" cy="7" r="2" />
                 <circle cx="8" cy="17" r="2" />
+              </svg>
+            {:else if item.id === "processes"}
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M12 3 4.5 6v5.5c0 4.4 3 8.2 7.5 9.5 4.5-1.3 7.5-5.1 7.5-9.5V6L12 3Z" />
+                <path d="m8.5 12 2.3 2.3 4.7-4.8" />
               </svg>
             {:else}
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -201,6 +226,8 @@
           <Overview {status} {events} {online} {now} {statusPath} />
         {:else if tab === "limits"}
           <Limits {status} {online} />
+        {:else if tab === "processes"}
+          <Processes {status} {processes} onSaved={refreshAll} />
         {:else}
           <History {history} {now} socketPath={statusPath} {status} />
         {/if}

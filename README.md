@@ -9,6 +9,8 @@
 - 通讯方式：通过 Unix domain stream socket（默认 `/run/vitalguard-rs.sock`）发送 JSON Lines 只读请求：
   - `{"cmd":"status"}`：当前运行状态、保活状态、已施加限制；
   - `{"cmd":"history","limit":8000}`：历史事件与周期采样（由守护进程保存在内存环形缓冲区）；
+  - `{"cmd":"processes"}`：当前运行进程列表（pid/comm/exe/uid/cgroup/分类）；
+  - `{"cmd":"set_protected_processes","processes":[...]}`：保存 GUI 管理的保活进程列表（仅允许 root 或活跃桌面会话用户；由 root daemon 校验后原子写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载）；
   - `{"cmd":"ping"}`：协议/版本探测。
 - 不通过只读共享文件通讯；daemon 在内存中维护当前状态与最近 20000 条历史记录，通过 socket 提供服务。
 - 可通过环境变量覆盖 socket 路径用于开发调试：
@@ -18,6 +20,7 @@
 
 - **总览**：保活状态（Idle/Active）、触发原因、CPU/内存/I/O PSI、可用内存、受压与保护对象数量；
 - **当前限制**：查看已写入 cgroup 的控制文件、当前值、原始值，以及 offender、保护性上限、受保护 cgroup 名单；
+- **保活进程**：查看运行中的进程并勾选/添加自定义匹配规则；保存后由 `vitalguard-rs` daemon 写入 `/etc/vitalguard-rs/50-gui.toml` 并热加载，GUI 不直接写系统配置；
 - **历史记录**：ECharts 压力曲线、可用内存与限制数量趋势、保活/释放事件时间线，支持 15 分钟到全部时间范围切换；
 - 自动刷新（状态 1 秒、历史 5 秒），守护进程离线或状态文件过期时给出提示。
 

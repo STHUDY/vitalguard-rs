@@ -88,6 +88,71 @@ fn get_status() -> StatusPayload {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct ProcessesPayload {
+    path: String,
+    exists: bool,
+    processes: Vec<Value>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MutationPayload {
+    path: String,
+    ok: bool,
+    message: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn get_processes() -> ProcessesPayload {
+    let path = socket_path();
+    let path_string = path.display().to_string();
+    match ipc_call(json!({ "cmd": "processes" })) {
+        Ok(Value::Array(processes)) => ProcessesPayload {
+            path: path_string,
+            exists: true,
+            processes,
+            error: None,
+        },
+        Ok(_) => ProcessesPayload {
+            path: path_string,
+            exists: true,
+            processes: Vec::new(),
+            error: Some("daemon returned an unexpected process payload".to_string()),
+        },
+        Err(e) => ProcessesPayload {
+            path: path_string,
+            exists: path.exists(),
+            processes: Vec::new(),
+            error: if path.exists() { Some(e) } else { None },
+        },
+    }
+}
+
+#[tauri::command]
+fn set_protected_processes(processes: Vec<String>) -> MutationPayload {
+    let path = socket_path();
+    let path_string = path.display().to_string();
+    match ipc_call(json!({ "cmd": "set_protected_processes", "processes": processes })) {
+        Ok(data) => MutationPayload {
+            path: path_string,
+            ok: true,
+            message: data
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            error: None,
+        },
+        Err(e) => MutationPayload {
+            path: path_string,
+            ok: false,
+            message: None,
+            error: Some(e),
+        },
+    }
+}
+
 #[tauri::command]
 fn get_history(limit: Option<usize>) -> HistoryPayload {
     let path = socket_path();
@@ -117,7 +182,12 @@ fn get_history(limit: Option<usize>) -> HistoryPayload {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_status, get_history])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            get_history,
+            get_processes,
+            set_protected_processes
+        ])
         .run(tauri::generate_context!())
         .expect("error while running vitalguard-rs-gui");
 }

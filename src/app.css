@@ -1162,3 +1162,144 @@ table.data tr:hover td {
     text-align: left;
   }
 }
+
+/* Processes configuration page */
+.banner-ok {
+  color: #a7f3d0;
+  background: rgba(52, 211, 153, 0.09);
+  border-color: rgba(52, 211, 153, 0.24);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: rgba(15, 23, 42, 0.7);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn.primary {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.9), rgba(34, 211, 238, 0.82));
+  border-color: transparent;
+  color: #04121f;
+  font-weight: 650;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #7dd3fc, #67e8f9);
+}
+
+.btn.ghost {
+  background: transparent;
+}
+
+.text-input {
+  flex: 1;
+  min-width: 220px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: rgba(8, 14, 26, 0.7);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.text-input:focus {
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.1);
+}
+
+.text-input::placeholder {
+  color: var(--muted-2);
+}
+
+.search-input {
+  flex: 0 1 260px;
+  min-width: 180px;
+}
+
+.custom-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(148, 163, 184, 0.18);
+  color: #dbeafe;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.chip-remove:hover {
+  background: rgba(251, 113, 133, 0.35);
+  color: #fff;
+}
+
+.process-table-wrap {
+  max-height: 520px;
+  overflow-y: auto;
+}
+
+.clickable-row {
+  cursor: pointer;
+}
+
+.clickable-row.selected-row td {
+  background: rgba(56, 189, 248, 0.075);
+}
+
+.clickable-row.selected-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--cyan);
+}
+
+table.data input[type="checkbox"],
+.check-label input[type="checkbox"] {
+  accent-color: var(--cyan);
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}

@@ -724,7 +724,7 @@ fn apply_control_request(
                 ))
             } else if has_processes || has_throttle {
                 Ok(format!(
-                    "已保存并热加载：{} 条关键保护规则、{} 条优先限制规则已写入 {}（下一 tick 生效）",
+                    "已保存并热加载：{} 条保护名单规则、{} 条优先限制规则已写入 {}（下一 tick 生效）",
                     count,
                     managed_throttle_processes.len(),
                     gui_path.display()
@@ -816,7 +816,7 @@ fn apply_control_request(
             *managed_processes = gui_config::load_managed_processes(gui_path);
             *managed_throttle_processes = gui_config::load_managed_throttle_processes(gui_path);
             Ok(format!(
-                "已保存并热加载：{} 条关键保护、{} 条优先限制规则已写入 {}（下一 tick 生效）",
+                "已保存并热加载：{} 条保护名单、{} 条优先限制规则已写入 {}（下一 tick 生效）",
                 critical_processes.len(),
                 throttle_processes.len(),
                 target.display()

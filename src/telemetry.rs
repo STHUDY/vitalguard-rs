@@ -29,6 +29,10 @@ pub struct RuntimeStatus {
     pub protected_limits: Vec<ProtectedLimitStatus>,
     pub offenders: Vec<OffenderStatus>,
     pub applied_limits: Vec<AppliedLimitStatus>,
+    /// Effective merged protected patterns from all loaded config files.
+    pub configured_processes: Vec<String>,
+    /// Protected patterns managed by the GUI config file.
+    pub managed_processes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -38,6 +42,7 @@ pub struct DaemonStatus {
     pub dry_run: bool,
     pub interval_ms: u64,
     pub socket: String,
+    pub gui_config_path: String,
     pub config_files: Vec<String>,
 }
 
@@ -114,6 +119,16 @@ pub struct OffenderStatus {
     pub memory_high_bytes: u64,
     pub memory_max_bytes: Option<u64>,
     pub io: Option<IoLimitStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessInfoStatus {
+    pub pid: u32,
+    pub comm: String,
+    pub exe: Option<String>,
+    pub uid: u32,
+    pub cgroup: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

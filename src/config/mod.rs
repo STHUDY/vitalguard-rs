@@ -15,6 +15,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/vitalguard-rs/config.toml";
 pub const DEFAULT_CONFIG_DIR: &str = "/etc/vitalguard-rs";
 pub const DEFAULT_SOCKET_PATH: &str = "/run/vitalguard-rs.sock";
 pub const DEFAULT_STATE_DIR: &str = "/run/vitalguard-rs";
+pub const DEFAULT_GUI_CONFIG_PATH: &str = "/etc/vitalguard-rs/50-gui.toml";
 
 pub const MIB: u64 = 1024 * 1024;
 
@@ -784,6 +785,8 @@ pub struct GeneralConfig {
     pub language: String,
     pub socket: PathBuf,
     pub state_dir: PathBuf,
+    /// Dedicated config file written by vitalguard-rs on behalf of vitalguard-rs-gui.
+    pub gui_config_path: PathBuf,
     pub dry_run: bool,
 }
 
@@ -794,6 +797,7 @@ impl Default for GeneralConfig {
             language: "auto".to_string(),
             socket: PathBuf::from(DEFAULT_SOCKET_PATH),
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+            gui_config_path: PathBuf::from(DEFAULT_GUI_CONFIG_PATH),
             dry_run: false,
         }
     }

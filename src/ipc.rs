@@ -18,9 +18,11 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -29,11 +31,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use crate::telemetry::{HistoryRecord, RuntimeStatus, STATUS_SCHEMA_VERSION};
+use crate::telemetry::{HistoryRecord, ProcessInfoStatus, RuntimeStatus, STATUS_SCHEMA_VERSION};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_HISTORY_RECORDS: usize = 20_000;
-const MAX_REQUEST_LINE_BYTES: u64 = 64 * 1024;
+const MAX_REQUEST_LINE_BYTES: u64 = 256 * 1024;
+
+/// Pending GUI configuration change processed by the daemon main loop.
+pub struct ControlRequest {
+    pub processes: Vec<String>,
+    pub reply: SyncSender<Result<String, String>>,
+}
 
 #[derive(Clone, Default)]
 pub struct IpcState {
@@ -44,6 +52,8 @@ pub struct IpcState {
 struct IpcData {
     status: Option<RuntimeStatus>,
     history: VecDeque<HistoryRecord>,
+    processes: Vec<ProcessInfoStatus>,
+    control: VecDeque<ControlRequest>,
 }
 
 impl IpcState {
@@ -81,6 +91,55 @@ impl IpcState {
             .cloned()
             .collect()
     }
+
+    pub fn update_processes(&self, processes: Vec<ProcessInfoStatus>) {
+        if let Ok(mut data) = self.inner.lock() {
+            data.processes = processes;
+        }
+    }
+
+    pub fn processes(&self) -> Vec<ProcessInfoStatus> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|data| data.processes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Queue a GUI config change and wait for the daemon main loop to apply it.
+    pub fn submit_set_protected_processes(&self, processes: Vec<String>) -> Result<String, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut data = self
+                .inner
+                .lock()
+                .map_err(|_| "IPC state lock poisoned".to_string())?;
+            if data.control.len() >= 16 {
+                return Err("too many pending configuration requests".to_string());
+            }
+            data.control.push_back(ControlRequest {
+                processes,
+                reply: tx,
+            });
+        }
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("daemon did not process the configuration request in time".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("daemon closed the configuration channel".to_string())
+            }
+        }
+    }
+
+    pub fn take_control_requests(&self) -> Vec<ControlRequest> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|mut data| data.control.drain(..).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +149,10 @@ enum IpcRequest {
     History {
         #[serde(default)]
         limit: Option<usize>,
+    },
+    Processes,
+    SetProtectedProcesses {
+        processes: Vec<String>,
     },
     Ping,
 }
@@ -124,7 +187,31 @@ impl IpcResponse {
     }
 }
 
-fn handle_request(state: &IpcState, line: &str) -> IpcResponse {
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.uid)
+}
+
+/// Configuration changes are only accepted from root or users with an active
+/// desktop session bus (`/run/user/<uid>/bus`).
+fn control_allowed_uid(uid: Option<u32>) -> bool {
+    let Some(uid) = uid else {
+        return false;
+    };
+    uid == 0 || Path::new(&format!("/run/user/{uid}/bus")).exists()
+}
+
+fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcResponse {
     let request: IpcRequest = match serde_json::from_str(line.trim()) {
         Ok(request) => request,
         Err(e) => return IpcResponse::error(format!("invalid request: {e}")),
@@ -145,6 +232,21 @@ fn handle_request(state: &IpcState, line: &str) -> IpcResponse {
                 Err(e) => IpcResponse::error(format!("failed to serialize history: {e}")),
             }
         }
+        IpcRequest::Processes => match serde_json::to_value(state.processes()) {
+            Ok(value) => IpcResponse::ok(value),
+            Err(e) => IpcResponse::error(format!("failed to serialize processes: {e}")),
+        },
+        IpcRequest::SetProtectedProcesses { processes } => {
+            if !control_allowed_uid(peer) {
+                return IpcResponse::error(
+                    "permission denied: configuration changes require root or an active desktop session user",
+                );
+            }
+            match state.submit_set_protected_processes(processes) {
+                Ok(message) => IpcResponse::ok(json!({ "message": message })),
+                Err(e) => IpcResponse::error(e),
+            }
+        }
         IpcRequest::Ping => IpcResponse::ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_version": IPC_PROTOCOL_VERSION,
@@ -154,8 +256,9 @@ fn handle_request(state: &IpcState, line: &str) -> IpcResponse {
 }
 
 fn handle_connection(mut stream: UnixStream, state: IpcState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let peer = peer_uid(&stream);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
@@ -167,7 +270,7 @@ fn handle_connection(mut stream: UnixStream, state: IpcState) {
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
-                let response = handle_request(&state, &line);
+                let response = handle_request(&state, &line, peer);
                 let Ok(mut text) = serde_json::to_string(&response) else {
                     break;
                 };
@@ -295,6 +398,7 @@ mod tests {
                 dry_run: false,
                 interval_ms: 1000,
                 socket: "/run/vitalguard-rs.sock".to_string(),
+                gui_config_path: "/etc/vitalguard-rs/50-gui.toml".to_string(),
                 config_files: vec!["/etc/vitalguard-rs/10-system.toml".to_string()],
             },
             system: crate::telemetry::SystemStatus {
@@ -325,6 +429,8 @@ mod tests {
             protected_limits: vec![],
             offenders: vec![],
             applied_limits: vec![],
+            configured_processes: vec!["sshd".to_string()],
+            managed_processes: vec!["sshd".to_string()],
         }
     }
 
@@ -413,5 +519,40 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         drop(first);
         let _ = fs::remove_file(&path);
+    }
+    #[test]
+    fn control_requests_are_queued_and_answered() {
+        let state = IpcState::new();
+        let sender = state.clone();
+        let handle = thread::spawn(move || {
+            sender.submit_set_protected_processes(vec!["my-app".to_string()])
+        });
+        let mut request = None;
+        for _ in 0..100 {
+            let mut pending = state.take_control_requests();
+            if let Some(req) = pending.pop() {
+                request = Some(req);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let request = request.expect("control request queued");
+        assert_eq!(request.processes, vec!["my-app"]);
+        request.reply.send(Ok("saved".to_string())).unwrap();
+        assert_eq!(handle.join().unwrap(), Ok("saved".to_string()));
+    }
+
+    #[test]
+    fn control_requires_root_or_desktop_session() {
+        assert!(control_allowed_uid(Some(0)));
+        assert!(!control_allowed_uid(None));
+        assert!(!control_allowed_uid(Some(u32::MAX)));
+        let denied = handle_request(
+            &IpcState::new(),
+            r#"{"cmd":"set_protected_processes","processes":["x"]}"#,
+            Some(u32::MAX),
+        );
+        assert!(!denied.ok);
+        assert!(denied.error.unwrap().contains("permission denied"));
     }
 }

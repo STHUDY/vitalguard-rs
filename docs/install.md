@@ -37,6 +37,7 @@ systemctl status vitalguard-rs
 | `/usr/bin/vitalguard-rs` | 主程序 | 所有安装包相同 |
 | `/etc/vitalguard-rs/10-system.toml` | 系统/SSH 链路的保护配置 | 标记为配置文件：Arch 使用 `backup`，deb 使用 `conffiles`，rpm 使用 `%config(noreplace)`；升级时不会覆盖用户修改 |
 | `/etc/vitalguard-rs/20-desktop.toml` | 桌面程序保护配置 | 同上 |
+| `/etc/vitalguard-rs/50-gui.toml` | 由 `vitalguard-rs-gui` 通过 daemon IPC 写入的保活进程选择 | 首次在 GUI 保存时由 root daemon 创建；修改后 daemon 热加载合并配置 |
 | `/usr/share/vitalguard-rs/locales/en.toml` | 英文语言包 | 所有安装包相同 |
 | `/usr/share/vitalguard-rs/locales/zh-CN.toml` | 简体中文语言包 | 所有安装包相同 |
 | `/usr/lib/systemd/system/vitalguard-rs.service` | systemd 服务单元 | Arch 与 RPM 使用此路径 |

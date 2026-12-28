@@ -1,5 +1,6 @@
 //! 守护进程主循环：定时采集、分类、保活状态机、cgroup 执行/回滚、信号优雅退出。
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,17 +13,19 @@ use tracing::{debug, info, warn};
 use crate::collector::Collector;
 use crate::config::Config;
 use crate::core::classifier::Classifier;
-use crate::core::model::{Classification, DeviceRef, Snapshot, format_rate};
+use crate::core::model::{Classification, DeviceRef, ProcessKind, Snapshot, format_rate};
 use crate::guard::survival::{
     IoLimitSpec, OffenderSpec, ProtectedLimitSpec, ProtectionSpec, SurvivalActuator,
     SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
 };
+use crate::gui_config;
 use crate::ipc::{IpcServer, IpcState};
 use crate::notify::{notify_engage, notify_release};
 use crate::telemetry::{
     AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HISTORY_SAMPLE_INTERVAL,
-    HistoryRecord, IoLimitStatus, OffenderStatus, ProtectedLimitStatus, ProtectionStatus,
-    RuntimeStatus, STATUS_SCHEMA_VERSION, SurvivalStatus, SystemStatus, now_unix_ms,
+    HistoryRecord, IoLimitStatus, OffenderStatus, ProcessInfoStatus, ProtectedLimitStatus,
+    ProtectionStatus, RuntimeStatus, STATUS_SCHEMA_VERSION, SurvivalStatus, SystemStatus,
+    now_unix_ms,
 };
 
 #[derive(Debug, Clone)]
@@ -41,6 +44,7 @@ pub struct DaemonOptions {
 ///   guard protections/caps with write-ahead journal and restores on exit.
 ///   The I/O QoS actuator (io.max priority preemption) still lands in M1/M2.
 pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
+    let mut cfg = cfg.clone();
     if !opts.dry_run {
         if !cfg.survival.enabled {
             bail!(
@@ -78,9 +82,26 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         debug!("M0 daemon only supports foreground operation; continuing as foreground");
     }
 
+    let gui_config_path = cfg.general.gui_config_path.clone();
+    let mut config_files = opts.config_files.clone();
+    if gui_config_path.exists() && !config_files.iter().any(|p| p == &gui_config_path) {
+        let mut files = config_files.clone();
+        files.push(gui_config_path.clone());
+        match Config::load_files(&files) {
+            Ok(loaded) => {
+                cfg = loaded;
+                config_files = files;
+            }
+            Err(e) => {
+                warn!(error = %e, path = %gui_config_path.display(), "failed to load existing GUI config file")
+            }
+        }
+    }
+    let mut managed_processes = gui_config::load_managed_processes(&gui_config_path);
+
     let interval = cfg.tick_interval();
     let mut collector = Collector::new(interval, cfg.monitor.devices.clone());
-    let classifier = Classifier::from_config(cfg);
+    let mut classifier = Classifier::from_config(&cfg);
     let own_pid = Some(std::process::id());
     let cores = online_cores();
 
@@ -141,6 +162,27 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     let mut last_history_sample: Option<Instant> = None;
     'outer: loop {
         let tick_start = Instant::now();
+        for request in ipc_state.take_control_requests() {
+            let reply = match apply_control_request(
+                &mut cfg,
+                &mut classifier,
+                &mut config_files,
+                &gui_config_path,
+                &request.processes,
+            ) {
+                Ok(normalized) => {
+                    let count = normalized.len();
+                    managed_processes = normalized;
+                    Ok(format!(
+                        "已保存并热加载：{} 条 GUI 保护进程规则已写入 {}（下一 tick 生效）",
+                        count,
+                        gui_config_path.display()
+                    ))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = request.reply.send(reply);
+        }
         let snapshot = match collector.collect(tick_start) {
             Ok(snapshot) => Some(snapshot),
             Err(e) => {
@@ -156,6 +198,9 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
 
         if let Some(snapshot) = snapshot {
             let classification = classifier.classify(&snapshot, own_pid);
+            if !opts.dry_run {
+                ipc_state.update_processes(build_process_infos(&snapshot, &classification));
+            }
             log_tick(
                 &snapshot,
                 &classification,
@@ -227,7 +272,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                     let status = build_runtime_status(
                         &snapshot,
                         &classification,
-                        cfg,
+                        &cfg,
                         &survival_policy,
                         &step,
                         survival_actuator.as_ref(),
@@ -236,6 +281,8 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                         tick_start,
                         now_unix,
                         &cfg.general.socket,
+                        &config_files,
+                        &managed_processes,
                     );
                     ipc_state.update_status(status.clone());
                     let sample_due = last_history_sample
@@ -324,6 +371,8 @@ fn build_runtime_status(
     now_instant: Instant,
     now_unix_ms: u64,
     socket_path: &Path,
+    config_files: &[PathBuf],
+    managed_processes: &[String],
 ) -> RuntimeStatus {
     let mem = snapshot.memory;
     let system = SystemStatus {
@@ -402,8 +451,8 @@ fn build_runtime_status(
             dry_run: opts.dry_run,
             interval_ms: writer_interval_ms(cfg),
             socket: socket_path.display().to_string(),
-            config_files: opts
-                .config_files
+            gui_config_path: cfg.general.gui_config_path.display().to_string(),
+            config_files: config_files
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
@@ -425,6 +474,76 @@ fn build_runtime_status(
         protected_limits,
         offenders,
         applied_limits,
+        configured_processes: cfg.protection.critical_processes.clone(),
+        managed_processes: managed_processes.to_vec(),
+    }
+}
+
+fn apply_control_request(
+    cfg: &mut Config,
+    classifier: &mut Classifier,
+    config_files: &mut Vec<PathBuf>,
+    gui_path: &Path,
+    processes: &[String],
+) -> Result<Vec<String>, String> {
+    let previous = fs::read_to_string(gui_path).ok();
+    let normalized = gui_config::save_managed_processes(gui_path, processes)?;
+    let mut files = config_files.clone();
+    if !files.iter().any(|p| p == gui_path) {
+        files.push(gui_path.to_path_buf());
+    }
+    match Config::load_files(&files) {
+        Ok(new_cfg) => {
+            *cfg = new_cfg;
+            *classifier = Classifier::from_config(cfg);
+            *config_files = files;
+            Ok(normalized)
+        }
+        Err(e) => {
+            // Best-effort rollback so a failed reload does not leave a bad file.
+            if let Some(previous) = previous {
+                let _ = fs::write(gui_path, previous);
+            } else {
+                let _ = fs::remove_file(gui_path);
+            }
+            Err(format!(
+                "failed to reload config after writing {}: {e}",
+                gui_path.display()
+            ))
+        }
+    }
+}
+
+fn build_process_infos(
+    snapshot: &Snapshot,
+    classification: &Classification,
+) -> Vec<ProcessInfoStatus> {
+    snapshot
+        .processes
+        .iter()
+        .map(|proc| {
+            let kind = classification
+                .process(&proc.key)
+                .map(|c| process_kind_name(c.kind))
+                .unwrap_or("skip");
+            ProcessInfoStatus {
+                pid: proc.key.pid,
+                comm: proc.comm.clone(),
+                exe: proc.exe.clone(),
+                uid: proc.uid,
+                cgroup: proc.cgroup.as_str().to_string(),
+                kind: kind.to_string(),
+            }
+        })
+        .collect()
+}
+
+fn process_kind_name(kind: ProcessKind) -> &'static str {
+    match kind {
+        ProcessKind::Critical => "critical",
+        ProcessKind::ThrottleGroup => "throttle_group",
+        ProcessKind::IsolatePid => "isolate_pid",
+        ProcessKind::Skip => "skip",
     }
 }
 

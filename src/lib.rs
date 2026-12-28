@@ -14,6 +14,7 @@ pub mod config;
 pub mod core;
 pub mod daemon;
 pub mod guard;
+pub mod gui_config;
 pub mod i18n;
 pub mod ipc;
 pub mod notify;

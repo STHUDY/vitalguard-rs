@@ -9,12 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iced::theme::Palette;
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::widget::{
-    button, canvas as canvas_widget, checkbox, column, container, progress_bar, row, rule,
-    scrollable, space, text, text_input,
+    button, canvas as canvas_widget, checkbox, column, container, mouse_area, progress_bar, row,
+    rule, scrollable, space, text, text_input,
 };
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Point, Rectangle, Size, Subscription,
-    Task, Theme, mouse,
+    Task, Theme, mouse, window,
 };
 
 use model::{
@@ -60,26 +60,6 @@ impl Tab {
             Tab::Settings => "通知设置",
         }
     }
-
-    fn title(self) -> &'static str {
-        match self {
-            Tab::Overview => "运行总览",
-            Tab::Limits => "当前限制",
-            Tab::Processes => "保活进程",
-            Tab::History => "历史记录",
-            Tab::Settings => "通知设置",
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Tab::Overview => "实时观察系统压力与保活状态",
-            Tab::Limits => "查看保活模式实际写入的资源限制",
-            Tab::Processes => "配置并选择需要保护的关键进程（由 daemon 写入系统配置）",
-            Tab::History => "回顾触发事件与资源压力变化",
-            Tab::Settings => "配置当前用户的桌面通知行为（setting.json）",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +88,13 @@ enum Message {
     SaveNotify,
     ReloadNotify,
     NotifySaved(Result<PathBuf, String>),
+    WindowId(Option<window::Id>),
+    WindowOpened(window::Id),
+    DragWindow,
+    MinimizeWindow,
+    ToggleMaximize,
+    CloseWindow,
+    ResizeWindow,
 }
 
 struct Feedback {
@@ -146,6 +133,7 @@ struct App {
     notify_saving: bool,
     notify_feedback: Option<Feedback>,
     notify_error: Option<String>,
+    window_id: Option<window::Id>,
 }
 
 impl App {
@@ -183,17 +171,22 @@ impl App {
             notify_saving: false,
             notify_feedback: None,
             notify_error: loaded_settings.error,
+            window_id: None,
         };
         let tasks = Task::batch([
             Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded),
             Task::perform(async { ipc::fetch_history(4000) }, Message::HistoryLoaded),
             Task::perform(async { ipc::fetch_processes() }, Message::ProcessesLoaded),
+            window::latest().map(Message::WindowId),
         ]);
         (state, tasks)
     }
 
     fn subscription(_state: &Self) -> Subscription<Message> {
-        iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+        Subscription::batch([
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
+            window::open_events().map(Message::WindowOpened),
+        ])
     }
 
     fn sync_managed(&mut self, status: &RuntimeStatus) {
@@ -492,6 +485,36 @@ impl App {
                 }
                 Task::none()
             }
+            Message::WindowId(id) => {
+                if self.window_id.is_none() {
+                    self.window_id = id;
+                }
+                Task::none()
+            }
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
+                Task::none()
+            }
+            Message::DragWindow => match self.window_id {
+                Some(id) => window::drag(id),
+                None => Task::none(),
+            },
+            Message::MinimizeWindow => match self.window_id {
+                Some(id) => window::minimize(id, true),
+                None => Task::none(),
+            },
+            Message::ToggleMaximize => match self.window_id {
+                Some(id) => window::toggle_maximize(id),
+                None => Task::none(),
+            },
+            Message::CloseWindow => match self.window_id {
+                Some(id) => window::close(id),
+                None => Task::none(),
+            },
+            Message::ResizeWindow => match self.window_id {
+                Some(id) => window::drag_resize(id, window::Direction::SouthEast),
+                None => Task::none(),
+            },
         }
     }
 
@@ -504,32 +527,13 @@ impl App {
             Tab::Settings => self.view_settings(),
         };
 
-        let page_header = row![
-            column![
-                text(self.tab.title()).size(22).color(C_TEXT),
-                text(self.tab.subtitle()).size(12.5).color(C_MUTED),
-            ]
-            .spacing(3),
-            space::horizontal().width(Fill),
-            button(text("刷新").size(12).color(C_TEXT))
-                .padding([7, 12])
-                .style(secondary_button)
-                .on_press(Message::Refresh),
-        ]
-        .align_y(Alignment::Center)
-        .width(Fill);
-
         container(
             column![
                 self.view_topbar(),
-                container(scrollable(
-                    container(column![page_header, content].spacing(14).width(Fill))
-                        .padding([16, 24])
-                        .width(Fill),
-                ),)
-                .height(Fill)
-                .width(Fill)
-                .style(main_content_style),
+                container(scrollable(container(content).padding([16, 24]).width(Fill)))
+                    .height(Fill)
+                    .width(Fill)
+                    .style(main_content_style),
                 self.view_statusbar(),
             ]
             .width(Fill)
@@ -580,14 +584,19 @@ impl App {
         .padding([6, 11])
         .style(move |_| pill_style(pill_tone));
 
-        let brand = row![
-            container(text("◆").size(16).color(Color::from_rgb(0.06, 0.08, 0.08)))
-                .padding([5, 7])
-                .style(mark_style),
-            text("vitalguard-rs").size(16).color(C_TEXT),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let brand = mouse_area(
+            row![
+                container(text("◆").size(16).color(Color::from_rgb(0.06, 0.08, 0.08)))
+                    .padding([5, 7])
+                    .style(mark_style),
+                text("vitalguard-rs").size(16).color(C_TEXT),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::DragWindow)
+        .on_double_click(Message::ToggleMaximize)
+        .interaction(mouse::Interaction::Grab);
 
         let tabs = row![
             self.nav_button(Tab::Overview),
@@ -599,18 +608,45 @@ impl App {
         .spacing(4)
         .align_y(Alignment::Center);
 
+        let drag_spacer = mouse_area(
+            container(space::horizontal().width(Fill))
+                .width(Fill)
+                .height(Fill),
+        )
+        .on_press(Message::DragWindow)
+        .on_double_click(Message::ToggleMaximize)
+        .interaction(mouse::Interaction::Grab);
+
+        let window_controls = row![
+            window_button("—", Message::MinimizeWindow, false),
+            window_button("□", Message::ToggleMaximize, false),
+            window_button("✕", Message::CloseWindow, true),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
         container(
             row![
                 brand,
-                space::horizontal().width(22),
+                space::horizontal().width(18),
                 tabs,
-                space::horizontal().width(Fill),
-                pill,
+                drag_spacer,
+                row![
+                    pill,
+                    button(text("刷新").size(12).color(C_TEXT))
+                        .padding([7, 12])
+                        .style(secondary_button)
+                        .on_press(Message::Refresh),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                space::horizontal().width(6),
+                window_controls,
             ]
             .align_y(Alignment::Center)
             .width(Fill),
         )
-        .padding([10, 20])
+        .padding([8, 14])
         .width(Fill)
         .style(topbar_style)
         .into()
@@ -655,9 +691,16 @@ impl App {
                 .color(if active { C_AMBER } else { C_MUTED })
                 .into(),
             );
+            items.push(space::horizontal().width(8).into());
         }
+        items.push(
+            mouse_area(container(text("◢").size(10).color(C_MUTED_2)).padding([0, 2]))
+                .on_press(Message::ResizeWindow)
+                .interaction(mouse::Interaction::ResizingDiagonallyDown)
+                .into(),
+        );
         container(row(items).spacing(2).align_y(Alignment::Center))
-            .padding([7, 20])
+            .padding([5, 16])
             .width(Fill)
             .style(statusbar_style)
             .into()
@@ -2683,6 +2726,41 @@ fn progress_style(color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
     }
 }
 
+fn window_button<'a>(label: &'a str, message: Message, close: bool) -> El<'a> {
+    button(text(label).size(13).color(C_MUTED))
+        .padding([5, 10])
+        .style(move |theme, status| window_button_style(theme, status, close))
+        .on_press(message)
+        .into()
+}
+
+fn window_button_style(_theme: &Theme, status: button::Status, close: bool) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if hovered {
+        if close {
+            Color::from_rgba(0.92, 0.43, 0.46, 0.85)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+        }
+    } else {
+        Color::TRANSPARENT
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: if hovered && close {
+            Color::WHITE
+        } else {
+            C_TEXT
+        },
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 fn card<'a>(content: impl Into<El<'a>>) -> Card<'a> {
     container(content)
         .padding(16)
@@ -2944,9 +3022,10 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(|_: &App| app_theme())
         .window_size(Size::new(1240.0, 820.0))
-        .window(iced::window::Settings {
+        .window(window::Settings {
             size: Size::new(1240.0, 820.0),
             min_size: Some(Size::new(960.0, 640.0)),
+            decorations: false,
             ..Default::default()
         });
     if let Some(font) = load_cjk_font() {

@@ -36,14 +36,19 @@
 npm install
 npm run check        # svelte-check 类型检查
 npm run build        # 构建前端到 dist/
-cargo build --manifest-path src-tauri/Cargo.toml --release
+# 生成独立可执行文件（必须启用 custom-protocol 以嵌入前端资源）
+cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+# 或一步完成：
+npm run build:app
 ```
+
+> 重要：生产二进制必须带 `--features custom-protocol` 构建；否则 Tauri 会尝试连接开发服务器 `http://127.0.0.1:1420`，出现 `Could not connect to 127.0.0.1: Connection refused`。
 
 开发模式：
 
 ```bash
 npm run dev
-# 另一个终端：
+# 另一个终端（开发模式不启用 custom-protocol，加载 devUrl）：
 cargo run --manifest-path src-tauri/Cargo.toml
 ```
 

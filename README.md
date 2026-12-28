@@ -37,6 +37,19 @@
 
 脚本会把各尺寸图标安装到 `~/.local/share/icons/hicolor/.../apps/vitalguard-rs-gui.*`，并生成 `~/.local/share/applications/vitalguard-rs-gui.desktop`，之后任务栏、应用菜单和窗口切换器都会显示图标。
 
+## 打包与发布
+
+```bash
+./scripts/package.sh arch deb binary
+```
+
+产物输出到 `dist/`：
+
+- `vitalguard-rs-gui-<version>-<release>-x86_64.pkg.tar.zst`（Arch / pacman，依赖 `vitalguard-rs`）
+- `vitalguard-rs-gui_<version>-<release>_amd64.deb`（Debian / Ubuntu，依赖 `vitalguard-rs`）
+- `vitalguard-rs-gui-<version>-linux-x86_64` 与 `.tar.gz`（裸二进制 + 图标/桌面入口/安装脚本）
+- `SHA256SUMS`
+
 ## 构建
 
 要求：

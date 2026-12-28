@@ -149,13 +149,6 @@ socket = "/run/vitalguard-rs.sock"
 state_dir = "/run/vitalguard-rs"      # 存放 survival-journal.json（以及规划中的 daemon.lock）
 dry_run = false
 
-[notify]
-enabled = true                     # 是否启用桌面通知（默认开启；设为 false 可关闭）
-desktop = true                     # 使用 notify-send 发送桌面通知（需要 libnotify / notify-send）
-on_engage = true                   # 进入保活并施加限制时通知
-on_release = true                  # 压力解除并还原限制时通知
-user = ""                          # 目标桌面用户；留空 = 通知所有有 /run/user/<uid>/bus 的桌面用户
-
 [monitor]
 interval_ms = 1000                 # 采样周期，范围 250..=5000
 devices = ["auto"]                 # "auto"（根挂载点设备）或显式 ["253:0", ...]
@@ -317,10 +310,40 @@ dirty_bytes = 268435456            # 256 MiB
 - `devices` 非空；每项为 `"auto"` 或 `"MAJ:MIN"`（数字）。
 - `critical_processes` 模式非空字符串；名单为空时合法（但没有关键进程保护，建议至少提供 `config/10-system.toml`）。
 - 优先级类：`rank` 为唯一非负整数；`default_class` 与 `protect_class` 必须引用已定义的类（含内置类）；规则中的 `class` 必须存在且每条规则至少有一个匹配条件；`comm`/`exe`/`cgroup_prefix` 非空；`exe` 必须为绝对路径。
-- `notify.user`：留空表示通知所有活跃桌面会话；非空时必须是合法用户名（不能以 `-` 开头，不能包含空白或特殊字符）。通知通过 `runuser -u <user> -- env DBUS_SESSION_BUS_ADDRESS=... notify-send ...` 以目标桌面用户身份发送，daemon 本身不以 root 身份向用户会话总线发送通知，也不执行任意用户配置命令。未安装 `notify-send` 时只记录调试日志，不影响保活功能。
+- 通知不属于进程/保活策略配置，不放在 TOML 中；见 2.3 用户通知配置 `setting.json`。
 - 类上限/下限：各维度 `floor ≤ 该类有效初始上限/ceiling`（当两者均设置时）；`ceiling_*` 若设置必须 > 0；`floor_*` 非负；`ceiling` 未设置表示该类无静态上限。
 
 > `Normal` 状态下若类的 `ceiling` 生效，`status` 会以 `static` 标记展示；`status` 输出中的受限对象列表新增 `class` 与 `reason`（`ceiling` / `preempt`）列。
+
+### 2.3 用户通知配置 `setting.json`
+
+桌面通知由每个用户自己的配置文件控制，路径：
+
+```text
+~/.config/vitalguard-rs/setting.json
+```
+
+示例（仓库中提供 `config/setting.json.example`）：
+
+```json
+{
+  "notify": {
+    "enabled": true,
+    "desktop": true,
+    "on_engage": true,
+    "on_release": true
+  }
+}
+```
+
+- `notify.enabled`：是否允许通知；缺少该字段时，只要 `setting.json` 存在且可解析，默认为 `true`。
+- `notify.desktop`：是否使用 `notify-send` 发送桌面通知。
+- `notify.on_engage`：保活模式进入 Active 并施加限制时通知。
+- `notify.on_release`：压力解除并还原限制时通知。
+- **文件不存在或 JSON 非法时，对该用户不发送通知**（非法文件会记录 warning 日志）。
+- daemon 以 root 运行，但只从每个活跃桌面用户的 `setting.json` 读取上述布尔开关，不执行其中的任何命令。
+- 通知发送方式：`runuser -u <user> -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus XDG_RUNTIME_DIR=/run/user/<uid> notify-send ...`；未安装 `notify-send`/libnotify 或发送失败时只记录调试日志，不影响保活功能。
+- daemon 自动扫描 `/run/user/<uid>/bus` 找到当前有桌面会话的用户；无桌面会话时不会发送通知。
 
 ## 3. IPC 协议
 

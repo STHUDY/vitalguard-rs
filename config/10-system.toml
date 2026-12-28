@@ -36,12 +36,3 @@ protected_cgroups = [
   "/system.slice/systemd-journald.service",
 ]
 exclude_cgroups = ["/init.scope"]
-
-[notify]
-# 保活模式进入限制/解除限制时的桌面通知（通过 notify-send，以桌面用户身份发送；需安装 libnotify）
-enabled = true
-desktop = true
-on_engage = true
-on_release = true
-# 留空表示通知所有有活跃会话总线的桌面用户；也可指定单个用户名，例如 "sthudy"
-user = ""

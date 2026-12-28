@@ -193,7 +193,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                             offender_paths.clone(),
                             None,
                         ));
-                        notify_engage(&cfg.notify, &step, classification.protected_cgroups.len());
+                        notify_engage(&step, classification.protected_cgroups.len());
                     } else if step.state == SurvivalState::Active
                         && !step.released
                         && last_active_targets
@@ -216,7 +216,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                             Vec::new(),
                             None,
                         ));
-                        notify_release(&cfg.notify);
+                        notify_release();
                     }
                     last_active_targets = if step.state == SurvivalState::Active {
                         Some(offender_paths)

@@ -1,25 +1,110 @@
 //! Desktop notifications for survival-guard limit events.
 //!
-//! The daemon runs as root. To deliver desktop notifications to logged-in
-//! users safely, `notify-send` is executed as the target user via `runuser`
-//! with that user's session bus address. Configuration is root-owned, so no
-//! arbitrary command is taken from user-writable files.
+//! Notification preferences are **per-user** and live in the user's
+//! `setting.json` (`~/.config/vitalguard-rs/setting.json`). The root daemon
+//! only reads boolean flags from that file; it never executes commands from
+//! user-writable files.
+//!
+//! The daemon runs as root, so `notify-send` is executed as the target desktop
+//! user via `runuser` with that user's session bus address.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::Deserialize;
 use tracing::{debug, warn};
 
-use crate::config::NotifyConfig;
 use crate::guard::survival::SurvivalStep;
+
+/// Per-user settings loaded from `~/.config/vitalguard-rs/setting.json`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct UserSettings {
+    pub notify: NotifySettings,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct NotifySettings {
+    /// Whether the user wants notifications at all. Defaults to `true` when a
+    /// setting.json exists; a missing/invalid file disables notifications.
+    pub enabled: bool,
+    /// Use `notify-send` desktop notifications.
+    pub desktop: bool,
+    /// Notify when limits are applied (entering survival mode).
+    pub on_engage: bool,
+    /// Notify when pressure clears and limits are restored.
+    pub on_release: bool,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            desktop: true,
+            on_engage: true,
+            on_release: true,
+        }
+    }
+}
+
+impl NotifySettings {
+    pub fn allows_engage(&self) -> bool {
+        self.enabled && self.desktop && self.on_engage
+    }
+
+    pub fn allows_release(&self) -> bool {
+        self.enabled && self.desktop && self.on_release
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserInfo {
+    name: String,
+    uid: u32,
+    home: PathBuf,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesktopTarget {
     user: String,
     uid: u32,
     bus: PathBuf,
+    home: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyEvent {
+    Engage,
+    Release,
+}
+
+/// Path to the per-user settings file inside a home directory.
+pub fn setting_path_for_home(home: &Path) -> PathBuf {
+    home.join(".config/vitalguard-rs/setting.json")
+}
+
+/// Load a user's `setting.json`; missing or invalid files disable notifications.
+pub fn load_user_settings(path: &Path) -> Option<UserSettings> {
+    if !path.is_file() {
+        return None;
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "failed to read user setting.json");
+            return None;
+        }
+    };
+    match serde_json::from_str::<UserSettings>(&text) {
+        Ok(settings) => Some(settings),
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "invalid user setting.json; notifications disabled for this user");
+            None
+        }
+    }
 }
 
 /// Format the notification title/body for an engage (limits applied) event.
@@ -69,54 +154,55 @@ fn short_cgroup(path: &str) -> String {
     }
 }
 
-/// Notify that limits were applied for a newly engaged survival step.
-pub fn notify_engage(cfg: &NotifyConfig, step: &SurvivalStep, protected_count: usize) {
-    if !cfg.enabled || !cfg.on_engage || !cfg.desktop {
-        return;
-    }
+/// Notify each active desktop user whose `setting.json` allows engage notices.
+pub fn notify_engage(step: &SurvivalStep, protected_count: usize) {
     let (title, body) = engage_message(step, protected_count);
-    send_desktop(cfg, &title, &body, "normal", "dialog-warning");
+    send_desktop(
+        &title,
+        &body,
+        "normal",
+        "dialog-warning",
+        NotifyEvent::Engage,
+    );
 }
 
-/// Notify that limits were restored after pressure cleared.
-pub fn notify_release(cfg: &NotifyConfig) {
-    if !cfg.enabled || !cfg.on_release || !cfg.desktop {
-        return;
-    }
+/// Notify each active desktop user whose `setting.json` allows release notices.
+pub fn notify_release() {
     let (title, body) = release_message();
-    send_desktop(cfg, &title, &body, "low", "dialog-information");
+    send_desktop(
+        &title,
+        &body,
+        "low",
+        "dialog-information",
+        NotifyEvent::Release,
+    );
 }
 
-fn send_desktop(cfg: &NotifyConfig, title: &str, body: &str, urgency: &str, icon: &str) {
-    let targets = desktop_targets(cfg);
+fn send_desktop(title: &str, body: &str, urgency: &str, icon: &str, event: NotifyEvent) {
+    let targets = desktop_targets();
     if targets.is_empty() {
         debug!("no active desktop notification target found");
         return;
     }
     for target in targets {
+        let settings_path = setting_path_for_home(&target.home);
+        let Some(settings) = load_user_settings(&settings_path) else {
+            debug!(user = %target.user, path = %settings_path.display(), "no user setting.json; skipping notification");
+            continue;
+        };
+        let allowed = match event {
+            NotifyEvent::Engage => settings.notify.allows_engage(),
+            NotifyEvent::Release => settings.notify.allows_release(),
+        };
+        if !allowed {
+            debug!(user = %target.user, "notification disabled by user setting.json");
+            continue;
+        }
         send_to_target(&target, title, body, urgency, icon);
     }
 }
 
-fn desktop_targets(cfg: &NotifyConfig) -> Vec<DesktopTarget> {
-    let wanted = cfg.user.trim();
-    if !wanted.is_empty() {
-        let Some(uid) = username_to_uid(wanted) else {
-            warn!(user = wanted, "notification target user not found");
-            return Vec::new();
-        };
-        let bus = PathBuf::from(format!("/run/user/{uid}/bus"));
-        if !bus.exists() {
-            debug!(user = wanted, uid, "notification target has no session bus");
-            return Vec::new();
-        }
-        return vec![DesktopTarget {
-            user: wanted.to_string(),
-            uid,
-            bus,
-        }];
-    }
-
+fn desktop_targets() -> Vec<DesktopTarget> {
     let Ok(entries) = fs::read_dir("/run/user") else {
         return Vec::new();
     };
@@ -132,10 +218,15 @@ fn desktop_targets(cfg: &NotifyConfig) -> Vec<DesktopTarget> {
         if !bus.exists() {
             continue;
         }
-        let Some(user) = uid_to_username(uid) else {
+        let Some(info) = user_info_by_uid(uid) else {
             continue;
         };
-        targets.push(DesktopTarget { user, uid, bus });
+        targets.push(DesktopTarget {
+            user: info.name,
+            uid,
+            bus,
+            home: info.home,
+        });
     }
     targets.sort_by_key(|target| target.uid);
     targets
@@ -182,28 +273,24 @@ fn send_to_target(target: &DesktopTarget, title: &str, body: &str, urgency: &str
     }
 }
 
-fn username_to_uid(name: &str) -> Option<u32> {
-    let c_name = CString::new(name).ok()?;
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    let rc = unsafe {
-        libc::getpwnam_r(
-            c_name.as_ptr(),
-            &mut pwd,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc == 0 && !result.is_null() {
-        Some(pwd.pw_uid)
-    } else {
-        None
+fn user_info_from_pwd(pwd: &libc::passwd) -> Option<UserInfo> {
+    if pwd.pw_name.is_null() || pwd.pw_dir.is_null() {
+        return None;
     }
+    let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    let home = unsafe { CStr::from_ptr(pwd.pw_dir) }
+        .to_string_lossy()
+        .into_owned();
+    Some(UserInfo {
+        name,
+        uid: pwd.pw_uid,
+        home: PathBuf::from(home),
+    })
 }
 
-fn uid_to_username(uid: u32) -> Option<String> {
+fn user_info_by_uid(uid: u32) -> Option<UserInfo> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0u8; 16 * 1024];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -216,12 +303,8 @@ fn uid_to_username(uid: u32) -> Option<String> {
             &mut result,
         )
     };
-    if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
-        Some(
-            unsafe { CStr::from_ptr(pwd.pw_name) }
-                .to_string_lossy()
-                .into_owned(),
-        )
+    if rc == 0 && !result.is_null() {
+        user_info_from_pwd(&pwd)
     } else {
         None
     }
@@ -233,6 +316,17 @@ mod tests {
     use crate::config::SurvivalConfig;
     use crate::core::model::{CgroupPath, Snapshot};
     use crate::guard::survival::{SurvivalPolicy, SurvivalState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_home(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "vitalguard-rs-setting-{label}-{}-{id}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn formats_engage_message_with_reasons_and_offenders() {
@@ -266,13 +360,42 @@ mod tests {
     }
 
     #[test]
-    fn missing_sender_binary_is_not_fatal() {
-        // Targets discovery is pure filesystem lookup; invalid user must yield empty list.
-        let cfg = NotifyConfig {
-            user: "__vitalguard_no_such_user__".to_string(),
-            ..NotifyConfig::default()
-        };
-        assert!(desktop_targets(&cfg).is_empty());
+    fn missing_or_invalid_user_setting_disables_notifications() {
+        let home = temp_home("missing");
+        let path = setting_path_for_home(&home);
+        assert!(load_user_settings(&path).is_none());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{not json").unwrap();
+        assert!(load_user_settings(&path).is_none());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn user_setting_json_controls_notification_flags() {
+        let home = temp_home("parse");
+        let path = setting_path_for_home(&home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        fs::write(
+            &path,
+            r#"{"notify":{"enabled":true,"desktop":true,"on_engage":true,"on_release":false}}"#,
+        )
+        .unwrap();
+        let settings = load_user_settings(&path).expect("settings");
+        assert!(settings.notify.allows_engage());
+        assert!(!settings.notify.allows_release());
+
+        fs::write(&path, r#"{"notify":{"enabled":false}}"#).unwrap();
+        let settings = load_user_settings(&path).expect("settings");
+        assert!(!settings.notify.allows_engage());
+        assert!(!settings.notify.allows_release());
+
+        fs::write(&path, r#"{"notify":{"on_engage":false}}"#).unwrap();
+        let settings = load_user_settings(&path).expect("settings");
+        assert!(!settings.notify.allows_engage());
+        assert!(settings.notify.allows_release());
+
+        let _ = fs::remove_dir_all(&home);
     }
 
     fn step_for_engage() -> SurvivalStep {

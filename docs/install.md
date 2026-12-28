@@ -13,7 +13,7 @@
 | RPM / yum / dnf | `vitalguard-rs-0.1.2-1.x86_64.rpm` | Fedora、RHEL、Rocky、Alma、openSUSE 等 | `sudo dnf install ./<文件>`（或 `sudo yum install ./<文件>`） |
 | 普通二进制 | `vitalguard-rs-0.1.2-linux-x86_64.tar.gz` 与同名裸二进制 | 任意 Linux | 解压后直接运行，不写入系统目录 |
 
-系统安装包（Arch / deb / rpm）会自动创建 `/etc/vitalguard-rs/` 并放入基础配置（`10-system.toml`、`20-desktop.toml`）；systemd unit 使用 `-c /etc/vitalguard-rs` 加载整个目录，因此后续在 `/etc/vitalguard-rs/` 下新增 `*.toml` 文件后重启服务即可生效，无需修改 unit。基础配置中的 `[notify]` 默认开启桌面通知；需要安装 `notify-send`（Arch：`libnotify`，Debian/Ubuntu：`libnotify-bin`，Fedora/RHEL：`libnotify`）和 `runuser`（`util-linux`），未安装时仅记录调试日志、不影响保活功能。
+系统安装包（Arch / deb / rpm）会自动创建 `/etc/vitalguard-rs/` 并放入基础配置（`10-system.toml`、`20-desktop.toml`）；systemd unit 使用 `-c /etc/vitalguard-rs` 加载整个目录，因此后续在 `/etc/vitalguard-rs/` 下新增 `*.toml` 文件后重启服务即可生效，无需修改 unit。桌面通知由每个用户自己的 `~/.config/vitalguard-rs/setting.json` 控制（示例见 `config/setting.json.example`）；需要安装 `notify-send`（Arch：`libnotify`，Debian/Ubuntu：`libnotify-bin`，Fedora/RHEL：`libnotify`）和 `runuser`（`util-linux`），未安装或用户未创建 `setting.json` 时不发送通知，仅记录调试日志、不影响保活功能。
 
 安装或升级完成时还会自动执行 `systemctl enable vitalguard-rs.service` 设置开机自启，并自动处理当前运行状态（仅在 systemd 正在运行时执行；chroot/容器中会自动跳过）：
 

@@ -1,0 +1,8 @@
+{
+  "notify": {
+    "enabled": true,
+    "desktop": true,
+    "on_engage": true,
+    "on_release": true
+  }
+}

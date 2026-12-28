@@ -269,7 +269,8 @@ protected_cgroups = [
 ]
 exclude_cgroups = ["/init.scope"]
 reserve_cpus = 1.0                 # 为非 offender 保留的 CPU 核数（下限 0.5×cores）
-max_offenders = 3
+dynamic_max_offenders = true       # 动态最大限制对象数：有效上限 = max(max_offenders, clamp(cores/2, 2, 8))，并自动选择覆盖候选负载 80% 的最重 cgroup；false 时固定为 max_offenders
+max_offenders = 3                  # 固定模式下的数量上限；动态模式下作为上限下限（实际数量自动计算）
 offender_min_memory_bytes = 16777216
 memory_trigger_ratio = 0.05        # 仅内存触发时 offender 需占至少 5% MemTotal（大内存主机避免门槛过高）
 offender_min_cpu_pct = 25.0

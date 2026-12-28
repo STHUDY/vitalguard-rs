@@ -95,6 +95,8 @@ pub struct GuiSurvivalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_offenders: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_max_offenders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reserve_cpus: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apply_io_limits: Option<bool>,
@@ -763,6 +765,7 @@ mod tests {
             release_mem_margin_ratio: Some(0.015),
             release_pressure_ratio: Some(0.75),
             max_offenders: Some(4),
+            dynamic_max_offenders: Some(true),
             reserve_cpus: Some(1.0),
             apply_io_limits: Some(true),
             offender_io_read_bps: Some(40 * 1024 * 1024),

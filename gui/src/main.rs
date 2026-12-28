@@ -233,7 +233,9 @@ impl ParamField {
             Self::RearmSecs => "释放后至少等待多久才可再次进入",
             Self::ReleaseMarginPct => "释放需高于触发阈值 1.5%×总内存（迟滞）",
             Self::ReleasePressurePct => "PSI 需降到触发阈值的此比例以下才算 calm",
-            Self::MaxOffenders => "每次最多限制的重负载 cgroup 数",
+            Self::MaxOffenders => {
+                "关闭动态开关时固定为此数量；动态模式下有效上限 = max(此值, 核数/2 且 2–8)，实际数量按候选负载覆盖率自动决定（覆盖 80% 候选负载）"
+            }
             Self::ReserveCpus => "为系统/SSH 保留的 CPU 核数",
             Self::IoReadMiB => "offender 读带宽上限（MiB/s）",
             Self::IoWriteMiB => "offender 写带宽上限（MiB/s）",
@@ -364,6 +366,7 @@ fn editable_settings_equal(a: &SurvivalSettingsStatus, b: &SurvivalSettingsStatu
         && (a.release_mem_margin_ratio - b.release_mem_margin_ratio).abs() < 1e-9
         && (a.release_pressure_ratio - b.release_pressure_ratio).abs() < 1e-9
         && a.max_offenders == b.max_offenders
+        && a.dynamic_max_offenders == b.dynamic_max_offenders
         && (a.reserve_cpus - b.reserve_cpus).abs() < 1e-9
         && a.apply_io_limits == b.apply_io_limits
         && a.offender_io_read_bps == b.offender_io_read_bps
@@ -412,6 +415,7 @@ enum Message {
     ToggleApplyIoLimits(bool),
     ToggleMemoryMax(bool),
     ToggleAggregateBudget(bool),
+    ToggleDynamicOffenders(bool),
     ResetParams,
     SaveStrategy,
     StrategySaved(Result<String, String>),
@@ -478,6 +482,7 @@ struct App {
     apply_io_limits: bool,
     enable_memory_max: bool,
     enable_aggregate_budget: bool,
+    enable_dynamic_offenders: bool,
     protection_level: ProtectionLevel,
     params_dirty: bool,
     saving_params: bool,
@@ -549,6 +554,7 @@ impl App {
             apply_io_limits: defaults.apply_io_limits,
             enable_memory_max: defaults.enable_memory_max,
             enable_aggregate_budget: defaults.enable_aggregate_budget,
+            enable_dynamic_offenders: defaults.dynamic_max_offenders,
             protection_level: ProtectionLevel::Balanced,
             params_dirty: false,
             saving_params: false,
@@ -724,6 +730,7 @@ impl App {
         self.apply_io_limits = settings.apply_io_limits;
         self.enable_memory_max = settings.enable_memory_max;
         self.enable_aggregate_budget = settings.enable_aggregate_budget;
+        self.enable_dynamic_offenders = settings.dynamic_max_offenders;
         self.protection_level = detect_level(settings);
     }
 
@@ -824,6 +831,7 @@ impl App {
             release_mem_margin_ratio: release_margin_pct / 100.0,
             release_pressure_ratio: release_pressure_pct / 100.0,
             max_offenders: max_offenders as usize,
+            dynamic_max_offenders: self.enable_dynamic_offenders,
             reserve_cpus,
             apply_io_limits: self.apply_io_limits,
             offender_io_read_bps: to_bps(io_read_mib, "限制读速率")?,
@@ -1252,6 +1260,13 @@ impl App {
             }
             Message::ToggleAggregateBudget(value) => {
                 self.enable_aggregate_budget = value;
+                self.protection_level = ProtectionLevel::Custom;
+                self.params_dirty = true;
+                self.params_feedback = None;
+                Task::none()
+            }
+            Message::ToggleDynamicOffenders(value) => {
+                self.enable_dynamic_offenders = value;
                 self.protection_level = ProtectionLevel::Custom;
                 self.params_dirty = true;
                 self.params_feedback = None;
@@ -3414,6 +3429,11 @@ impl App {
                     checkbox(self.enable_aggregate_budget)
                         .label("启用 app.slice 聚合预算（对整个桌面应用集合施加 memory.high / swap.max，持续高压时每 2s 收紧）")
                         .on_toggle(Message::ToggleAggregateBudget)
+                        .size(15)
+                        .text_size(12.5),
+                    checkbox(self.enable_dynamic_offenders)
+                        .label("启用动态最大限制对象数（按 CPU 核数扩展上限，并按候选负载覆盖率自动决定实际数量，避免固定 Top-3 轮换）")
+                        .on_toggle(Message::ToggleDynamicOffenders)
                         .size(15)
                         .text_size(12.5),
                     checkbox(self.apply_io_limits)

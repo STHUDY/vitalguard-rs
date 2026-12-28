@@ -44,7 +44,13 @@ pub struct SurvivalConfig {
     pub protected_cgroups: Vec<String>,
     pub exclude_cgroups: Vec<String>,
     pub reserve_cpus: f64,
+    /// Fixed maximum offender count when `dynamic_max_offenders = false`; in
+    /// dynamic mode it is the minimum ceiling (see `dynamic_max_offenders`).
     pub max_offenders: usize,
+    /// Dynamically size the offender cohort from CPU cores (cap `max(
+    /// max_offenders, clamp(cores/2, 2, 8))`) and load coverage (include
+    /// heaviest candidates until 80% of candidate load is covered).
+    pub dynamic_max_offenders: bool,
     pub offender_min_memory_bytes: u64,
     /// A cgroup triggered only by memory pressure must hold at least this
     /// fraction of MemTotal to be considered a memory offender.
@@ -101,6 +107,7 @@ impl Default for SurvivalConfig {
             exclude_cgroups: Vec::new(),
             reserve_cpus: 1.0,
             max_offenders: 3,
+            dynamic_max_offenders: true,
             offender_min_memory_bytes: 16 * MIB,
             // 5% of MemTotal: on a 32 GiB desktop this lets ~1.6 GiB memory
             // hogs qualify under memory pressure (20% = 6.4 GiB was far too high).

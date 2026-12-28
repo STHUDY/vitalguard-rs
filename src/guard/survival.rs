@@ -1057,7 +1057,50 @@ fn select_offenders(
             })
             .then_with(|| a.3.path.cmp(&b.3.path))
     });
-    candidates.truncate(cfg.max_offenders.max(1));
+    // Select the offender cohort. In fixed mode truncate at max_offenders.
+    // In dynamic mode allow up to max(max_offenders, clamp(cores/2, 2, 8))
+    // and keep the heaviest candidates until they cover 80% of the candidate
+    // load, so one or two dominant apps do not drag in lightly loaded ones,
+    // while several competing heavy apps are capped together instead of
+    // rotating through a fixed Top-3 boundary.
+    const DYNAMIC_COVERAGE: f64 = 0.80;
+    const DYNAMIC_CAP_MAX: usize = 8;
+    let cap = if cfg.dynamic_max_offenders {
+        let auto = (cores / 2).clamp(2, DYNAMIC_CAP_MAX);
+        cfg.max_offenders.max(auto).max(1)
+    } else {
+        cfg.max_offenders.max(1)
+    };
+    if cfg.dynamic_max_offenders && candidates.len() > 1 {
+        let contribution = |c: &(f64, u64, bool, &crate::core::model::CgroupSample)| -> f64 {
+            if memory_triggered {
+                c.1 as f64
+            } else {
+                c.0.max(0.0)
+            }
+        };
+        let total: f64 = candidates.iter().map(contribution).sum();
+        if total > 0.0 {
+            let threshold = total * DYNAMIC_COVERAGE;
+            let mut accumulated = 0.0;
+            let mut keep = 0usize;
+            for candidate in &candidates {
+                if keep >= cap {
+                    break;
+                }
+                keep += 1;
+                accumulated += contribution(candidate);
+                if accumulated >= threshold {
+                    break;
+                }
+            }
+            candidates.truncate(keep.max(1).min(cap));
+        } else {
+            candidates.truncate(cap);
+        }
+    } else {
+        candidates.truncate(cap);
+    }
     let count = candidates.len();
     if count == 0 {
         return Vec::new();
@@ -2322,7 +2365,8 @@ mod tests {
 
     #[test]
     fn triggers_on_memory_headroom_and_caps_compile_session() {
-        let cfg = loaded_survival_cfg();
+        let mut cfg = loaded_survival_cfg();
+        cfg.dynamic_max_offenders = false;
         let mut policy = SurvivalPolicy::new();
         let now = Instant::now();
         let snap = snapshot(
@@ -2831,6 +2875,7 @@ mod tests {
     fn memory_pressure_ranks_offenders_by_memory_not_cpu() {
         let mut cfg = loaded_survival_cfg();
         cfg.max_offenders = 1;
+        cfg.dynamic_max_offenders = false;
         let mut policy = SurvivalPolicy::new();
         let now = Instant::now();
         let snap = snapshot(
@@ -2865,6 +2910,7 @@ mod tests {
     fn offender_set_churn_is_debounced() {
         let mut cfg = loaded_survival_cfg();
         cfg.max_offenders = 1;
+        cfg.dynamic_max_offenders = false;
         let mut policy = SurvivalPolicy::new();
         let t0 = Instant::now();
         let a = cg("/system.slice/a.service", 150.0, 10 << 20, 128 << 20);
@@ -2897,6 +2943,7 @@ mod tests {
     fn preferred_bulk_cgroup_is_selected_before_larger_normal_one() {
         let mut cfg = loaded_survival_cfg();
         cfg.max_offenders = 1;
+        cfg.dynamic_max_offenders = false;
         let mut policy = SurvivalPolicy::new();
         let t0 = Instant::now();
         let bulk = CgroupPath::new("/system.slice/bulk.service");
@@ -2917,6 +2964,59 @@ mod tests {
             "/system.slice/bulk.service",
             "bulk (优先限制) cgroups should be capped first among eligible candidates"
         );
+    }
+
+    #[test]
+    fn dynamic_max_offenders_scales_with_cores_and_coverage() {
+        // CPU pressure with 12 equal heavy candidates on 16 cores: auto cap is
+        // clamp(16/2, 2, 8) = 8, and 80% coverage would need 10, so cap wins.
+        let mut cfg = loaded_survival_cfg();
+        cfg.max_offenders = 3;
+        cfg.dynamic_max_offenders = true;
+        let mut policy = SurvivalPolicy::new();
+        let t0 = Instant::now();
+        let cgroups: Vec<_> = (0..12)
+            .map(|i| {
+                cg(
+                    &format!("/user.slice/u/app-{i}.scope"),
+                    100.0,
+                    10 << 20,
+                    200 << 20,
+                )
+            })
+            .collect();
+        let mut snap = snapshot(mem(31_000, 10_000), cgroups, 0.0);
+        snap.cpu_pressure = Some(psi(80.0));
+        policy.step(&snap, &cfg, t0, 16);
+        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
+        assert!(step.newly_engaged);
+        assert_eq!(step.offenders.len(), 8);
+
+        // Fixed mode still respects max_offenders exactly.
+        cfg.dynamic_max_offenders = false;
+        cfg.max_offenders = 2;
+        let mut policy = SurvivalPolicy::new();
+        policy.step(&snap, &cfg, t0, 16);
+        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
+        assert_eq!(step.offenders.len(), 2);
+
+        // Memory pressure where one app dominates 85% of candidate memory:
+        // dynamic coverage keeps only that app even though cap would allow more.
+        cfg.dynamic_max_offenders = true;
+        cfg.max_offenders = 3;
+        let mut policy = SurvivalPolicy::new();
+        let snap = snapshot(
+            mem(31_000, 2_000),
+            vec![
+                cg("/user.slice/u/big.scope", 30.0, 10 << 20, 9_000 << 20),
+                cg("/user.slice/u/small.scope", 30.0, 10 << 20, 1_600 << 20),
+            ],
+            0.0,
+        );
+        policy.step(&snap, &cfg, t0, 16);
+        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
+        assert_eq!(step.offenders.len(), 1);
+        assert_eq!(step.offenders[0].cgroup.as_str(), "/user.slice/u/big.scope");
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub struct SurvivalSettingsStatus {
     pub release_mem_margin_ratio: f64,
     pub release_pressure_ratio: f64,
     pub max_offenders: usize,
+    #[serde(default = "default_true")]
+    pub dynamic_max_offenders: bool,
     pub reserve_cpus: f64,
     pub apply_io_limits: bool,
     pub offender_io_read_bps: u64,
@@ -76,6 +78,7 @@ impl Default for SurvivalSettingsStatus {
             release_mem_margin_ratio: 0.015,
             release_pressure_ratio: 0.75,
             max_offenders: 3,
+            dynamic_max_offenders: true,
             reserve_cpus: 1.0,
             apply_io_limits: true,
             offender_io_read_bps: 50 * 1024 * 1024,

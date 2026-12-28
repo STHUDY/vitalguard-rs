@@ -648,6 +648,7 @@ fn build_runtime_status(
             release_mem_margin_ratio: cfg.survival.release_mem_margin_ratio,
             release_pressure_ratio: cfg.survival.release_pressure_ratio,
             max_offenders: cfg.survival.max_offenders,
+            dynamic_max_offenders: cfg.survival.dynamic_max_offenders,
             reserve_cpus: cfg.survival.reserve_cpus,
             apply_io_limits: cfg.survival.apply_io_limits,
             offender_io_read_bps: cfg.survival.offender_io_read_bps,

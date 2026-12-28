@@ -43,7 +43,7 @@ cargo run -- daemon --foreground --dry-run
 - 交叉编译可传 `--target <TRIPLE>`（需先自行准备目标工具链；包架构按 triple 前缀映射）。
 - `arch` 需要 `makepkg`（`base-devel`，AUR 包规范）；`rpm` 需要 `rpmbuild`（Arch 安装 `rpm-tools`，Debian/Ubuntu 安装 `rpm`）；`deb` 优先用 `dpkg-deb`，没有时自动使用 `ar` + `tar` 生成兼容的 `.deb`。
 - 安装内容：`/usr/bin/vitalguard-rs`、`/etc/vitalguard-rs/` 目录及基础配置 `10-system.toml` 与 `20-desktop.toml`（以配置文件方式安装，升级保留用户修改；systemd unit 以 `-c /etc/vitalguard-rs` 加载整个目录）、`/usr/share/vitalguard-rs/locales/{en,zh-CN}.toml`、systemd unit `vitalguard-rs.service`（Arch/RPM 在 `/usr/lib/systemd/system/`，Deb 在 `/lib/systemd/system/`）、README 与 LICENSE。
-- 安装/升级脚本：Arch `.INSTALL`（`post_install`/`post_upgrade`）、deb `postinst`、rpm `%post` 会在 systemd 运行时自动 `systemctl enable vitalguard-rs.service`，并在服务已运行时 `restart`、未运行时 `start`；卸载脚本会停止并 disable 服务。
+- 安装/升级脚本：Arch `.INSTALL`（`post_install`/`post_upgrade`）、deb `postinst`、rpm `%post` 会在 systemd 运行时自动 `systemctl enable` 并 `systemctl restart vitalguard-rs.service`；卸载脚本会停止并 disable 服务。
 - 普通二进制（`binary` 目标）同时产出可直接运行的裸二进制文件和包含配置/语言包/unit 的 `vitalguard-rs-<version>-linux-<arch>.tar.gz`。
 - 生成的包默认不签名；发布前用 `gpg`/`rpm --addsign`/`dpkg-sig` 等自行签名，并校验 `dist/SHA256SUMS`。
 

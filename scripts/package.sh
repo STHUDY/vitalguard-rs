@@ -274,16 +274,10 @@ _vitalguard_install() {
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         if systemctl enable vitalguard-rs.service >/dev/null 2>&1; then
-            if systemctl is-active --quiet vitalguard-rs.service; then
-                if systemctl restart vitalguard-rs.service >/dev/null 2>&1; then
-                    echo "Enabled and restarted vitalguard-rs.service"
-                else
-                    echo "warning: enabled vitalguard-rs.service but restart failed; check journalctl -u vitalguard-rs" >&2
-                fi
-            elif systemctl start vitalguard-rs.service >/dev/null 2>&1; then
-                echo "Enabled and started vitalguard-rs.service"
+            if systemctl restart vitalguard-rs.service >/dev/null 2>&1; then
+                echo "Enabled and restarted vitalguard-rs.service"
             else
-                echo "warning: enabled vitalguard-rs.service but start failed; check journalctl -u vitalguard-rs" >&2
+                echo "warning: enabled vitalguard-rs.service but restart failed; check journalctl -u vitalguard-rs" >&2
             fi
         fi
     fi
@@ -400,16 +394,10 @@ set -e
 if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     if systemctl enable vitalguard-rs.service >/dev/null 2>&1; then
-        if systemctl is-active --quiet vitalguard-rs.service; then
-            if systemctl restart vitalguard-rs.service >/dev/null 2>&1; then
-                echo "Enabled and restarted vitalguard-rs.service"
-            else
-                echo "warning: enabled vitalguard-rs.service but restart failed; check journalctl -u vitalguard-rs" >&2
-            fi
-        elif systemctl start vitalguard-rs.service >/dev/null 2>&1; then
-            echo "Enabled and started vitalguard-rs.service"
+        if systemctl restart vitalguard-rs.service >/dev/null 2>&1; then
+            echo "Enabled and restarted vitalguard-rs.service"
         else
-            echo "warning: enabled vitalguard-rs.service but start failed; check journalctl -u vitalguard-rs" >&2
+            echo "warning: enabled vitalguard-rs.service but restart failed; check journalctl -u vitalguard-rs" >&2
         fi
     fi
 fi
@@ -540,16 +528,10 @@ ${rpm_doc_files}%dir /usr/share/licenses/vitalguard-rs
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
     if systemctl enable vitalguard-rs.service >/dev/null 2>&1; then
-        if systemctl is-active --quiet vitalguard-rs.service; then
-            if systemctl restart vitalguard-rs.service >/dev/null 2>&1; then
-                echo "Enabled and restarted vitalguard-rs.service"
-            else
-                echo "warning: enabled vitalguard-rs.service but restart failed; check journalctl -u vitalguard-rs" >&2
-            fi
-        elif systemctl start vitalguard-rs.service >/dev/null 2>&1; then
-            echo "Enabled and started vitalguard-rs.service"
+        if systemctl restart vitalguard-rs.service >/dev/null 2>&1; then
+            echo "Enabled and restarted vitalguard-rs.service"
         else
-            echo "warning: enabled vitalguard-rs.service but start failed; check journalctl -u vitalguard-rs" >&2
+            echo "warning: enabled vitalguard-rs.service but restart failed; check journalctl -u vitalguard-rs" >&2
         fi
     fi
 fi

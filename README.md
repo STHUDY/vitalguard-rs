@@ -70,7 +70,7 @@ vitalguard-rs status --dry-run
 # 3. 试运行后台保护（只看不做，不会改动系统）
 sudo vitalguard-rs -c /etc/vitalguard-rs/10-system.toml /etc/vitalguard-rs/20-desktop.toml daemon --foreground --dry-run
 
-# 4. 系统安装包会在安装/升级时自动设为开机启动并启动服务；如需手动重启：
+# 4. 系统安装包会在安装/升级时自动设为开机启动并 restart 服务；如需手动重启：
 sudo systemctl restart vitalguard-rs
 ```
 

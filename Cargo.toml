@@ -6,7 +6,15 @@ description = "Native desktop GUI for vitalguard-rs using Iced"
 license = "Apache-2.0"
 
 [dependencies]
-iced = { version = "0.14", features = ["tokio", "canvas"] }
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "x11",
+    "wayland",
+    "tokio",
+    "canvas",
+    "crisp",
+    "linux-theme-detection",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"

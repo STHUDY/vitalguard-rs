@@ -1,6 +1,6 @@
 # vitalguard-rs-gui
 
-`vitalguard-rs-gui` 是 [vitalguard-rs](https://github.com/STHUDY/vitalguard-rs) 的独立桌面 GUI 分支，使用 **Rust + Iced 0.14（wgpu / tiny-skia）** 构建，不依赖 WebKitGTK、Node.js 或前端构建链。
+`vitalguard-rs-gui` 是 [vitalguard-rs](https://github.com/STHUDY/vitalguard-rs) 的独立桌面 GUI 分支，使用 **Rust + Iced 0.14（tiny-skia 纯软件渲染，不依赖 OpenGL/Vulkan/EGL）** 构建，不依赖 WebKitGTK、Node.js 或前端构建链。
 
 ## 与主程序的关系
 
@@ -29,7 +29,7 @@
 
 - Rust stable（edition 2024，需要 Rust 1.88+）
 - Linux 桌面环境（Wayland 或 X11；Iced 默认启用两者）
-- Vulkan / OpenGL 驱动；Iced 默认带 `wgpu` + `tiny-skia` 回退渲染器
+- 无需 OpenGL/Vulkan/EGL；使用 tiny-skia 纯 CPU 渲染 + 系统窗口后端（Wayland/X11）
 
 ```bash
 cargo build --release
@@ -41,7 +41,7 @@ cargo build --release
 ./target/release/vitalguard-rs-gui
 ```
 
-> 相比之前的 Tauri/WebKitGTK 版本，Iced 为原生 Rust 窗口应用，不使用 WebKit 浏览器内核，因此没有 WebKitGTK 软件渲染导致的界面卡顿问题。
+> 相比之前的 Tauri/WebKitGTK 版本，Iced 为原生 Rust 窗口应用，不使用 WebKit 浏览器内核，也禁用了 wgpu/EGL 以避开无 GL 环境下的 `khronos-egl` panic。
 
 ## 许可
 

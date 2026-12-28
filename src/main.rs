@@ -438,7 +438,9 @@ enum Message {
     MinimizeWindow,
     ToggleMaximize,
     CloseWindow,
-    ResizeWindow,
+    CursorMoved(Point),
+    WindowResized(Size),
+    PointerPressed,
 }
 
 struct Feedback {
@@ -504,6 +506,8 @@ struct App {
     config_feedback: Option<Feedback>,
     new_config_name: String,
     window_id: Option<window::Id>,
+    cursor_pos: Option<Point>,
+    window_size: Size,
 }
 
 impl App {
@@ -573,6 +577,8 @@ impl App {
             config_feedback: None,
             new_config_name: String::new(),
             window_id: None,
+            cursor_pos: None,
+            window_size: Size::new(1240.0, 820.0),
         };
         let tasks = Task::batch([
             Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded),
@@ -591,6 +597,8 @@ impl App {
         Subscription::batch([
             iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
             window::open_events().map(Message::WindowOpened),
+            window::resize_events().map(|(_, size)| Message::WindowResized(size)),
+            iced::event::listen_with(pointer_event_message),
         ])
     }
 
@@ -1607,10 +1615,22 @@ impl App {
                 Some(id) => window::close(id),
                 None => Task::none(),
             },
-            Message::ResizeWindow => match self.window_id {
-                Some(id) => window::drag_resize(id, window::Direction::SouthEast),
-                None => Task::none(),
-            },
+            Message::CursorMoved(position) => {
+                self.cursor_pos = Some(position);
+                Task::none()
+            }
+            Message::WindowResized(size) => {
+                self.window_size = size;
+                Task::none()
+            }
+            Message::PointerPressed => {
+                if let (Some(id), Some(pos)) = (self.window_id, self.cursor_pos)
+                    && let Some(direction) = resize_direction_at(pos, self.window_size)
+                {
+                    return window::drag_resize(id, direction);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1794,10 +1814,28 @@ impl App {
             items.push(space::horizontal().width(8).into());
         }
         items.push(
-            mouse_area(container(text("◢").size(10).color(C_MUTED_2)).padding([0, 2]))
-                .on_press(Message::ResizeWindow)
-                .interaction(mouse::Interaction::ResizingDiagonallyDown)
+            text("拖动窗口边缘或右下角可调整大小")
+                .size(10)
+                .color(C_MUTED_2)
                 .into(),
+        );
+        items.push(space::horizontal().width(4).into());
+        items.push(
+            mouse_area(
+                container(text("◢").size(13).color(C_MUTED))
+                    .padding([1, 4])
+                    .style(|_| container::Style {
+                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.04).into()),
+                        border: Border {
+                            color: C_BORDER,
+                            width: 1.0,
+                            radius: 5.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            )
+            .interaction(mouse::Interaction::ResizingDiagonallyDown)
+            .into(),
         );
         container(row(items).spacing(2).align_y(Alignment::Center))
             .padding([5, 16])
@@ -4513,6 +4551,68 @@ fn level_description(level: ProcessLevel) -> &'static str {
         ProcessLevel::BaseCritical => {
             "规则已在其他配置文件中，只读；列表中显示来源文件并标注只读，切换写入目标后可修改"
         }
+    }
+}
+
+fn pointer_event_message(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::CursorMoved(position))
+        }
+        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            Some(Message::PointerPressed)
+        }
+        _ => None,
+    }
+}
+
+/// Detect whether `position` (window-relative logical coordinates) lies within
+/// one of the frameless resize zones: outer edges or corners. The bottom-right
+/// corner uses a larger hit area matching the visible resize grip.
+fn resize_direction_at(position: Point, size: Size) -> Option<window::Direction> {
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    if position.x < -1.0
+        || position.y < -1.0
+        || position.x > size.width + 1.0
+        || position.y > size.height + 1.0
+    {
+        return None;
+    }
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 14.0;
+    const GRIP: f32 = 30.0;
+    let left = position.x <= EDGE;
+    let right = position.x >= size.width - EDGE;
+    let top = position.y <= EDGE;
+    let bottom = position.y >= size.height - EDGE;
+    let grip_br = position.x >= size.width - GRIP && position.y >= size.height - GRIP;
+    let corner_tl = position.x <= CORNER && position.y <= CORNER;
+    let corner_tr = position.x >= size.width - CORNER && position.y <= CORNER;
+    let corner_bl = position.x <= CORNER && position.y >= size.height - CORNER;
+    if grip_br || (right && bottom) {
+        Some(window::Direction::SouthEast)
+    } else if corner_tl || (left && top) {
+        Some(window::Direction::NorthWest)
+    } else if corner_tr || (right && top) {
+        Some(window::Direction::NorthEast)
+    } else if corner_bl || (left && bottom) {
+        Some(window::Direction::SouthWest)
+    } else if top {
+        Some(window::Direction::North)
+    } else if bottom {
+        Some(window::Direction::South)
+    } else if left {
+        Some(window::Direction::West)
+    } else if right {
+        Some(window::Direction::East)
+    } else {
+        None
     }
 }
 

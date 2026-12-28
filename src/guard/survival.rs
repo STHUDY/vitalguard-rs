@@ -388,7 +388,13 @@ impl SurvivalPolicy {
             SurvivalState::Active => {
                 // Fast attack: any engage-threshold pressure immediately resets
                 // the calm/recovery progress and re-tightens full limits.
-                let (reasons, memory_pressure) = pressure_reasons(snapshot, cfg);
+                let (mut reasons, memory_pressure) = pressure_reasons(snapshot, cfg);
+                // Our own cpu.max quotas can keep CPU PSI high while most CPU
+                // capacity is actually idle. Ignore CPU PSI for Active
+                // re-tightening/calm decisions when measured utilization is low.
+                if cpu_pressure_is_self_throttled(snapshot, cores) {
+                    reasons.retain(|reason| !reason.starts_with("psi_cpu_some="));
+                }
                 if !reasons.is_empty() {
                     self.high_count = self.high_count.saturating_add(1);
                     self.low_count = 0;
@@ -457,7 +463,7 @@ impl SurvivalPolicy {
                 // Deadband / hysteresis zone: pressure is below engage level but
                 // not yet calm enough to release. Hold current limits, leak calm
                 // credit slowly instead of resetting it abruptly.
-                if !release_blocking_reasons(snapshot, cfg).is_empty() {
+                if !release_blocking_reasons(snapshot, cfg, cores).is_empty() {
                     self.high_count = 0;
                     self.low_count = self.low_count.saturating_sub(1);
                     self.stage_calm = self.stage_calm.saturating_sub(1);
@@ -833,9 +839,41 @@ fn release_memory_limit_bytes(total_kb: u64, cfg: &SurvivalConfig) -> u64 {
     engage.saturating_add(margin)
 }
 
+/// Fraction of total CPU capacity below which CPU PSI is considered an
+/// artifact of our own offender cpu.max throttling rather than real CPU
+/// contention. A 20-core host with <10 cores actually busy cannot be genuinely
+/// CPU-starved; high PSI there comes from tasks waiting in throttled cgroups.
+const CPU_UTILIZATION_SELF_THROTTLE_MAX: f64 = 0.50;
+
+fn total_cpu_utilization(snapshot: &Snapshot, cores: usize) -> Option<f64> {
+    let mut sum = 0.0f64;
+    let mut any = false;
+    for cg in &snapshot.cgroups {
+        if let Some(cpu) = cg.cpu_pct {
+            any = true;
+            sum += cpu.max(0.0);
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(sum / (cores.max(1) as f64 * 100.0))
+}
+
+/// True when CPU PSI is likely inflated by our own cgroup CPU caps: measured
+/// CPU usage across samples is well below total capacity.
+fn cpu_pressure_is_self_throttled(snapshot: &Snapshot, cores: usize) -> bool {
+    total_cpu_utilization(snapshot, cores)
+        .is_some_and(|utilization| utilization < CPU_UTILIZATION_SELF_THROTTLE_MAX)
+}
+
 /// Reasons that keep an Active guard from considering the system calm.
 /// Uses lower pressure thresholds than `pressure_reasons` (hysteresis).
-fn release_blocking_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> Vec<String> {
+fn release_blocking_reasons(
+    snapshot: &Snapshot,
+    cfg: &SurvivalConfig,
+    cores: usize,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     if let Some(mem) = &snapshot.memory {
         let avail = mem.available_kb.saturating_mul(1024);
@@ -861,7 +899,7 @@ fn release_blocking_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> Vec<St
         && cfg.cpu_pressure_high > 0.0
     {
         let release = cfg.cpu_pressure_high * cfg.release_pressure_ratio;
-        if p.some.avg10 >= release {
+        if p.some.avg10 >= release && !cpu_pressure_is_self_throttled(snapshot, cores) {
             reasons.push(format!("psi_cpu_some={:.2}%>=release", p.some.avg10));
         }
     }
@@ -3274,6 +3312,60 @@ mod tests {
         for spec in &specs {
             assert!(spec.memory_min_bytes <= spec.memory_low_bytes);
         }
+    }
+
+    #[test]
+    fn active_cpu_psi_ignored_when_actual_cpu_utilization_is_low() {
+        let cfg = loaded_survival_cfg();
+        let cores = 20usize;
+        let t0 = Instant::now();
+        // Real CPU pressure first: all cores busy (sum 1900% / 2000 capacity).
+        let busy = {
+            let mut snap = snapshot(
+                mem(31_000, 10_000),
+                vec![cg("/user.slice/u/heavy.scope", 1900.0, 10 << 20, 200 << 20)],
+                0.0,
+            );
+            snap.cpu_pressure = Some(psi(90.0));
+            snap
+        };
+        // Same high PSI but actual CPU usage dropped to 10% of capacity: this
+        // is the signature of our own offender throttling keeping PSI high.
+        let throttled = {
+            let mut snap = snapshot(
+                mem(31_000, 10_000),
+                vec![cg("/user.slice/u/heavy.scope", 200.0, 10 << 20, 200 << 20)],
+                0.0,
+            );
+            snap.cpu_pressure = Some(psi(90.0));
+            snap
+        };
+        let mut policy = SurvivalPolicy::new();
+        policy.step(&busy, &cfg, t0, cores);
+        let step = policy.step(&busy, &cfg, t0 + Duration::from_secs(1), cores);
+        assert!(step.newly_engaged);
+        let mut t = t0 + Duration::from_secs(1);
+        // With high PSI and high real utilization it must stay Active.
+        for _ in 0..5 {
+            t += Duration::from_secs(1);
+            let step = policy.step(&busy, &cfg, t, cores);
+            assert_eq!(step.state, SurvivalState::Active);
+        }
+        // Utilization drops below 50% while PSI stays high: it must now calm
+        // down and release instead of being stuck Active forever.
+        let mut released = false;
+        for _ in 0..30 {
+            t += Duration::from_secs(1);
+            if policy.step(&throttled, &cfg, t, cores).released {
+                released = true;
+                break;
+            }
+        }
+        assert!(
+            released,
+            "self-throttled CPU PSI must not keep the guard Active forever"
+        );
+        assert_eq!(policy.state(), SurvivalState::Idle);
     }
 
     #[test]

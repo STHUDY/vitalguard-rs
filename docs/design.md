@@ -313,7 +313,7 @@ full avg10=0.05 avg60=0.06 avg300=1.48 total=33228883
 - 采样周期 `sample_ms=500`（daemon 取 `min(monitor.interval_ms, survival.sample_ms)`），连续 `trigger_samples=2` 次满足压力 **且能选出至少一个可限流 cgroup** 才进入 Active；没有可限流对象时保持 Idle（避免在基线余量偏低时无意义地反复保护）。
 - **释放与平滑退出（双阈值迟滞 + 漏桶确认 + 分级回退 + 抖动退避）**：
   - 触发阈值与释放阈值分离（Schmitt trigger）：内存释放要求 `MemAvailable ≥ 触发阈值 + release_mem_margin_ratio(1.5%) × MemTotal`；CPU PSI 释放要求 `some avg10 < cpu_pressure_high × release_pressure_ratio(0.75)`。处于两者之间的“迟滞死区”时保持当前限制，不累计 calm 信用，反而按漏桶每次衰减 1 点，避免噪声导致提前释放。
-  - 连续 `release_samples=8` 次确认 calm 且 Active 持续超过 `cooldown_secs=5 s` 后，不一次性全部还原，而是分两级平滑退出：stage 1 先撤销 offender 的 `cpu.max`/`memory.high`/`io.max` 上限，保留保护性上限和 `cpu.weight`/`memory.low`；stage 2 再撤销受保护 cgroup 的保护性上限，仅保留保护值；每一级需再持续 `max(1, release_samples/4)` 个 calm 样本。任一级出现触发阈值压力立即回到 stage 0 并重新施加完整限制（快速回紧）；低延迟快层探测在恢复阶段发现压力也会提前触发全量复核（亚秒级）。
+  - 连续 `release_samples=8` 次确认 calm 且 Active 持续超过 `cooldown_secs=5 s` 后，不一次性全部还原，而是分两级平滑退出：stage 1 先撤销 offender 的 `cpu.max`/`memory.high`/`io.max` 上限，保留保护性上限和 `cpu.weight`/`memory.low`；stage 2 再撤销受保护 cgroup 的保护性上限，仅保留保护值；每一级需再持续 `max(1, release_samples/4)` 个 calm 样本。任一级出现触发阈值压力立即回到 stage 0 并重新施加完整限制（快速回紧）；低延迟快层探测在恢复阶段发现压力也会提前触发全量复核（亚秒级）。为避免自身 CPU 限流造成“CPU PSI 居高不下”的释放死锁：Active 期间若所有采集 cgroup 的 CPU 实际使用率合计低于总核数的 50%，则忽略 CPU PSI 对追加重压/阻止 calm 的影响（此时高 PSI 来自被 cpu.max 限流任务排队，而非真实 CPU 不足）。
   - 若释放后在短窗口（`max(6×rearm_secs, 60s)`）内再次进入保活，视为抖动（flap），下一次释放所需的 calm 样本数按 2 的幂退避（1×→2×→4×，上限 4×），进一步抑制阈值附近的周期性振荡；长时间稳定后自动重置。
   - 释放后 `rearm_secs=10 s` 内不重新进入（给 PSI 滑动平均衰减时间）。
 - 实验过程中曾出现“限流 → 全局 memory PSI 99% → 刚释放又重入”的振荡，已通过上述“MemAvailable 主触发 + rearm 冷却 + 迟滞/分级释放”修复。

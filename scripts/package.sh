@@ -5,7 +5,7 @@
 #   deb    : Debian / Ubuntu (.deb; dpkg-deb or ar+tar fallback)
 #   binary : plain binary + tarball (binary, assets, installer script)
 #
-# Usage: scripts/package.sh [FORMAT...] [--output DIR] [--no-build]
+# Usage: scripts/package.sh [FORMAT...] [--output DIR] [--release N] [--no-build]
 
 set -euo pipefail
 
@@ -14,6 +14,7 @@ cd "$ROOT"
 
 FORMATS=()
 OUT_DIR="dist"
+RELEASE=1
 BUILD=1
 
 usage() {
@@ -26,8 +27,9 @@ Formats (default: arch deb binary):
   binary    standalone binary + tarball with assets and desktop installer
 
 Options:
-  --output <DIR>   Output directory (default: dist)
-  --no-build       Reuse existing target/release/vitalguard-rs-gui
+  --output <DIR>      Output directory (default: dist)
+  --release <N>       Package release / iteration (default: 1)
+  --no-build          Reuse existing target/release/vitalguard-rs-gui
   -h, --help       Show this help
 USAGE
 }
@@ -37,6 +39,8 @@ while [[ $# -gt 0 ]]; do
         -h|--help) usage; exit 0 ;;
         --output) [[ $# -ge 2 ]] || { echo "error: --output needs a value" >&2; exit 1; }; OUT_DIR="$2"; shift 2 ;;
         --output=*) OUT_DIR="${1#*=}"; shift ;;
+        --release) [[ $# -ge 2 ]] || { echo "error: --release needs a value" >&2; exit 1; }; RELEASE="$2"; shift 2 ;;
+        --release=*) RELEASE="${1#*=}"; shift ;;
         --no-build) BUILD=0; shift ;;
         arch|deb|binary) FORMATS+=("$1"); shift ;;
         *) echo "error: unknown argument: $1" >&2; usage >&2; exit 1 ;;
@@ -52,7 +56,6 @@ BINARY="$ROOT/target/release/vitalguard-rs-gui"
 [[ -x "$BINARY" ]] || { echo "error: binary not found: $BINARY" >&2; exit 1; }
 
 VERSION="$(awk -F'"' '/^version = /{print $2; exit}' "$ROOT/Cargo.toml")"
-RELEASE=1
 [[ -n "$VERSION" ]] || { echo "error: failed to read version from Cargo.toml" >&2; exit 1; }
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in

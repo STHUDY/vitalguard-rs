@@ -35,8 +35,9 @@ pub struct SurvivalConfig {
     /// the guard release only after pressure falls clearly below the trigger.
     pub release_pressure_ratio: f64,
     /// Enable the hierarchical aggregate budget on systemd `app.slice` (all
-    /// user applications share one AIMD-controlled memory.high/swap.max
-    /// envelope, in addition to stable per-cgroup caps).
+    /// user applications share one growth-ceiling memory.high/swap.max
+    /// envelope (kept above live usage so it does not force synchronous
+    /// reclaim), in addition to stable per-cgroup caps).
     pub enable_aggregate_budget: bool,
     /// Aggregate swap.max cap as a fraction of MemTotal (clamped to
     /// available swap and a 256 MiB floor) when aggregate budgets are active.

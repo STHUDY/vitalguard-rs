@@ -146,10 +146,13 @@ const MAX_FLAP_BACKOFF: u32 = 2;
 const FLAP_WINDOW_MIN_SECS: u64 = 60;
 /// Minimum time an offender set is kept before membership may churn again.
 const OFFENDER_MIN_HOLD: Duration = Duration::from_secs(5);
-/// Aggregate budget controller: multiplicative decrease every interval while
-/// pressure is not calm (AIMD-style attack; release is handled by hysteresis).
+/// Aggregate budget controller: keep a small headroom above the *current*
+/// aggregate usage so app.slice memory.high caps future growth without forcing
+/// synchronous reclaim (which froze every desktop window when the budget was
+/// driven far below live usage). When usage falls, the budget tracks down.
 const BUDGET_ADJUST_INTERVAL: Duration = Duration::from_secs(2);
-const BUDGET_DECREASE_FACTOR: f64 = 0.85;
+const BUDGET_HEADROOM_MIN_BYTES: u64 = 64 * 1024 * 1024;
+const BUDGET_HEADROOM_RATIO: f64 = 0.01;
 const BUDGET_FLOOR_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const BUDGET_FLOOR_RATIO: f64 = 0.10;
 const BUDGET_SWAP_MIN_BYTES: u64 = 256 * 1024 * 1024;
@@ -508,26 +511,15 @@ impl SurvivalPolicy {
             if self.budgets.iter().any(|b| b.cgroup == group) {
                 continue;
             }
-            let group_mem: u64 = snapshot
-                .cgroups
-                .iter()
-                .filter(|cg| cg.path.is_same_or_descendant_of(&group))
-                .filter_map(|cg| cg.memory_current)
-                .fold(0u64, u64::saturating_add);
+            let group_mem = group_memory_current_bytes(snapshot, &group);
             if group_mem == 0 {
                 continue;
             }
-            let target_avail = snapshot
-                .memory
-                .map(|m| release_memory_limit_bytes(m.total_kb, cfg))
-                .unwrap_or(0);
-            let available = snapshot
-                .memory
-                .map(|m| m.available_kb.saturating_mul(1024))
-                .unwrap_or(0);
-            let deficit = target_avail.saturating_sub(available);
-            let cut = deficit.max(group_mem / 20);
-            let initial = group_mem.saturating_sub(cut).max(floor);
+            // Ceiling for growth: current app.slice usage plus small headroom.
+            // Never start below live usage; leaf offender caps do the actual
+            // reclaim while this aggregate limit prevents further growth.
+            let headroom = budget_headroom_bytes(total_bytes);
+            let initial = group_mem.saturating_add(headroom).max(floor);
             self.budgets.push(CgroupBudgetSpec {
                 cgroup: group,
                 memory_high_bytes: Some(initial),
@@ -556,16 +548,24 @@ impl SurvivalPolicy {
             .map(|m| m.total_kb.saturating_mul(1024))
             .unwrap_or(0);
         let floor = ((total_bytes as f64 * BUDGET_FLOOR_RATIO) as u64).max(BUDGET_FLOOR_MIN_BYTES);
+        let headroom = budget_headroom_bytes(total_bytes);
         let mut changed = false;
         for budget in &mut self.budgets {
-            if let Some(high) = budget.memory_high_bytes {
-                let reduced = ((high as f64 * BUDGET_DECREASE_FACTOR) as u64)
-                    .max(floor)
-                    .min(high.saturating_sub(1));
-                if reduced < high {
-                    budget.memory_high_bytes = Some(reduced);
-                    changed = true;
-                }
+            let Some(high) = budget.memory_high_bytes else {
+                continue;
+            };
+            let current = group_memory_current_bytes(snapshot, &budget.cgroup);
+            if current == 0 {
+                continue;
+            }
+            // Follow usage downward, but never lower the ceiling below live
+            // usage + headroom; and never raise it (that would defeat the cap
+            // on further growth).
+            let target = current.saturating_add(headroom).max(floor);
+            let new_high = high.min(target);
+            if new_high < high {
+                budget.memory_high_bytes = Some(new_high);
+                changed = true;
             }
         }
         if changed {
@@ -600,7 +600,12 @@ impl SurvivalPolicy {
                 } else {
                     budget_bytes / members.len() as u64
                 };
-                let high = share.max(leaf_floor).min(budget_bytes).max(1);
+                let share_high = share.max(leaf_floor).min(budget_bytes).max(1);
+                // Keep the stricter of the fair share and the leaf cap already
+                // computed from current availability (otherwise a growth-only
+                // aggregate budget would loosen/overwrite the real offender cap).
+                let existing_cap = self.offenders[idx].memory_high_bytes.max(1);
+                let high = share_high.min(existing_cap);
                 self.offenders[idx].memory_high_bytes = high;
                 self.offenders[idx].memory_max_bytes = if cfg.enable_memory_max {
                     Some((high as f64 * cfg.memory_max_ratio) as u64)
@@ -668,6 +673,19 @@ fn memory_available_limit_bytes(total_kb: u64, cfg: &SurvivalConfig) -> u64 {
 /// Return the systemd user-application aggregate slice (`.../app.slice`) that
 /// contains `path`, if any. This lets the controller cap all user applications
 /// with one hierarchical memory budget instead of only a Top-K leaf list.
+fn budget_headroom_bytes(total_bytes: u64) -> u64 {
+    BUDGET_HEADROOM_MIN_BYTES.max((total_bytes as f64 * BUDGET_HEADROOM_RATIO) as u64)
+}
+
+fn group_memory_current_bytes(snapshot: &Snapshot, group: &CgroupPath) -> u64 {
+    snapshot
+        .cgroups
+        .iter()
+        .filter(|cg| cg.path.is_same_or_descendant_of(group))
+        .filter_map(|cg| cg.memory_current)
+        .fold(0u64, u64::saturating_add)
+}
+
 fn aggregate_budget_group(path: &CgroupPath) -> Option<CgroupPath> {
     let parts: Vec<&str> = path
         .as_str()
@@ -2814,7 +2832,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_app_slice_budget_is_created_and_tightened() {
+    fn aggregate_app_slice_budget_tracks_usage_without_forcing_reclaim() {
         let mut cfg = loaded_survival_cfg();
         cfg.enable_aggregate_budget = true;
         let mut policy = SurvivalPolicy::new();
@@ -2827,7 +2845,8 @@ mod tests {
                 mem_mb << 20,
             )
         };
-        // 31 GiB host with only 2 GiB available triggers memory pressure.
+        // 31 GiB host with only 2 GiB available triggers memory pressure;
+        // app.slice live usage is 10 GiB.
         let mut snap = snapshot(
             mem(31_000, 2_000),
             vec![app("app-steam", 6_000), app("app-firefox", 4_000)],
@@ -2837,6 +2856,7 @@ mod tests {
             memory.swap_total_kb = 36_000 * 1024;
             memory.swap_free_kb = 8_000 * 1024;
         }
+        let live = 10_000u64 << 20;
         let mut t = t0;
         policy.step(&snap, &cfg, t, 4);
         t += Duration::from_secs(1);
@@ -2850,25 +2870,46 @@ mod tests {
         );
         let initial = budget.memory_high_bytes.expect("aggregate memory.high");
         assert!(budget.memory_swap_max_bytes.is_some());
-        assert!(initial < 10_000u64 << 20);
+        // Initial ceiling is live usage plus headroom: never below live usage,
+        // otherwise the kernel would synchronously reclaim every desktop app.
+        assert!(initial >= live, "budget must not start below live usage");
+        assert!(initial <= live + (512 << 20), "headroom should stay small");
         for o in &step.offenders {
             assert!(o.memory_high_bytes <= initial);
         }
 
-        // Persistent pressure tightens the budget (AIMD) every control interval.
+        // While usage stays flat under pressure, the ceiling stays a growth cap
+        // and is not repeatedly multiplied down below live usage.
         for _ in 0..4 {
             t += Duration::from_secs(2);
             let step = policy.step(&snap, &cfg, t, 4);
-            let current = step.budgets[0].memory_high_bytes.unwrap();
-            assert!(current <= initial);
+            assert_eq!(step.budgets[0].memory_high_bytes.unwrap(), initial);
         }
-        let step = policy.step(&snap, &cfg, t + Duration::from_secs(2), 4);
-        let tightened = step.budgets[0].memory_high_bytes.unwrap();
-        assert!(
-            tightened < initial,
-            "budget should decrease under sustained pressure"
+
+        // When leaf offender caps reduce app.slice usage, the ceiling follows
+        // downward while remaining above live usage.
+        let shrunk = snapshot(
+            mem(31_000, 2_000),
+            vec![app("app-steam", 4_000), app("app-firefox", 2_000)],
+            0.0,
         );
-        assert!(tightened >= 256 * 1024 * 1024);
+        t += Duration::from_secs(2);
+        let step = policy.step(&shrunk, &cfg, t, 4);
+        let tracked = step.budgets[0].memory_high_bytes.unwrap();
+        assert!(tracked < initial);
+        assert!(tracked >= 6_000u64 << 20);
+        assert!(tracked > 6_000u64 << 20, "keeps headroom above live usage");
+
+        // If live usage grows back above the ceiling, the ceiling must not be
+        // raised (otherwise growth would never be capped).
+        let grown = snapshot(
+            mem(31_000, 2_000),
+            vec![app("app-steam", 7_000), app("app-firefox", 5_000)],
+            0.0,
+        );
+        t += Duration::from_secs(2);
+        let step = policy.step(&grown, &cfg, t, 4);
+        assert!(step.budgets[0].memory_high_bytes.unwrap() <= tracked);
     }
 
     #[test]

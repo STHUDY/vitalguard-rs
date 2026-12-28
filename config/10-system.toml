@@ -35,9 +35,11 @@ sample_ms = 1000
 # - calm 确认后先撤销 offender 上限，再撤销保护性上限，最后撤销保护（分级回退）
 # release_mem_margin_ratio = 0.015
 # release_pressure_ratio = 0.75
-# 聚合预算：对 systemd user@.service 下的 app.slice 施加 AIMD 控制的
-# memory.high / swap.max 总预算，覆盖全部桌面应用（不只是 Top-K 叶子 cgroup）；
-# 持续高压时每 2s 乘性收紧 15%，释放时随分级回退一起还原。
+# 聚合预算：对 systemd user@.service 下的 app.slice 施加 memory.high / swap.max
+# 总预算，覆盖全部桌面应用（不只是 Top-K 叶子 cgroup）。memory.high 始终保持在
+# 当前 app.slice 实际用量之上（+头寸，约 max(64MiB, 1% MemTotal)），只限制继续
+# 增长、不强行同步回收全部窗口；实际回收由叶子 offender 上限完成，用量回落后
+# 聚合上限再跟随下移；释放时随分级回退一起还原。
 # enable_aggregate_budget = true
 # aggregate_swap_cap_ratio = 0.15   # 聚合 swap.max 上限 = max(256MiB, MemTotal × 0.15)，不超过换页总空间
 # 仅内存触发时单个 offender 的最小内存占比（默认 5% MemTotal）

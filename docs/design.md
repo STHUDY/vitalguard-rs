@@ -349,8 +349,8 @@ full avg10=0.05 avg60=0.06 avg300=1.48 total=33228883
 
 **高压持续期的聚合预算与目标稳定性（v0.2.1 增强）**
 
-- **聚合预算（AIMD）**：内存压力下优先锁定 systemd 用户应用聚合 slice（如 `/user.slice/user-1000.slice/user@1000.service/app.slice`），对其设置 `memory.high` 和 `memory.swap.max`（`max(256MiB, MemTotal × aggregate_swap_cap_ratio)`，默认 0.15）；不再只依赖 3 个叶子 cgroup。预算初始为当前 app.slice 用量减去余量缺口（至少削减 5%）；只要压力持续（含迟滞死区），每 2s 将预算乘性收紧 15%（最低为 `max(256MiB, 10% MemTotal)`）。这覆盖 Steam 客户端与游戏 scope、Firefox、Lutris、Chromium、VSCode 等所有桌面应用，避免 Top-K 漏选和 swap 被单个应用耗尽。
-- **叶子公平分配**：聚合预算按 offender 当前 `memory.current` 比例 water-filling 分配给受管叶子 cgroup 的 `memory.high`；叶子上限只负责公平性，聚合层负责全局安全。
+- **聚合预算（增长上限，不强制回收）**：内存压力下对 systemd 用户应用聚合 slice（如 `/user.slice/user-1000.slice/user@1000.service/app.slice`）设置 `memory.high` 和 `memory.swap.max`（`max(256MiB, MemTotal × aggregate_swap_cap_ratio)`，默认 0.15）。`memory.high` 初始为当前 app.slice 实际用量 + 头寸（`max(64MiB, 1% MemTotal)`），之后只随实际用量回落下移、不向上扩张，**始终不低于当前实际用量 + 头寸**；实际内存回收由叶子 offender 的 `memory.high`（取计算值与聚合公平份额中的更严格者）完成。这样可以限制整体继续增长和 swap 被单个应用耗尽，同时避免把整个 app.slice 压到远低于实时用量导致内核同步回收、所有桌面窗口（以及同在 app.slice 下的 `vitalguard-rs-gui`）一起卡死。
+- **叶子公平分配**：聚合预算按 offender 当前 `memory.current` 比例 water-filling 计算公平份额；叶子实际的 `memory.high` 取公平份额与 `select_offenders` 按可用余量计算值的更严格者，确保聚合层只限制继续增长、实际回收仍由重负载叶子 offender 承担。
 - **内存优先排序**：内存触发时，offender 先按 `memory.current` 降序排序，再按综合 CPU/IO/内存分数；`memory_trigger_ratio` 默认由 0.20 调整为 0.05（32 GiB 桌面上约 1.6 GiB 即可入选，避免 3.6 GiB 级 Steam 客户端被 6.4 GiB 门槛排除）。CPU 触发时仍按综合评分排序。
 - **目标集合稳定**：offender 集合变化按集合（忽略顺序）比较，并设置 5 秒最小持有时间（旧 cgroup 全部仍存在时），避免 1 秒级 `targets_changed` 抖动；`AppliedSignature` 对 protection/offender/budget 排序后比较，顺序变化不再触发重复写入。
 - 退出阶段仍保留迟滞 + 漏桶 calm + 分级释放：stage 1 仅撤销叶子 offender 上限（保留聚合预算与保护），stage 2 撤销保护性上限，最后才恢复聚合预算与保护值并进入 Idle。

@@ -1,9 +1,12 @@
 mod ipc;
 mod model;
+mod settings;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iced::theme::Palette;
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::widget::{
     button, canvas as canvas_widget, checkbox, column, container, progress_bar, row, rule,
@@ -18,21 +21,25 @@ use model::{
     AppliedLimitStatus, HistoryRecord, HistorySample, OffenderStatus, ProcessInfoStatus,
     ProtectedLimitStatus, RuntimeStatus,
 };
+use settings::NotifySettings;
 
 type El<'a> = Element<'a, Message>;
 type Card<'a> = iced::widget::Container<'a, Message>;
 
-const C_PANEL: Color = Color::from_rgb(0.055, 0.086, 0.157);
-const C_PANEL_2: Color = Color::from_rgb(0.075, 0.115, 0.195);
-const C_BORDER: Color = Color::from_rgba(0.58, 0.64, 0.72, 0.16);
-const C_TEXT: Color = Color::from_rgb(0.90, 0.93, 0.99);
-const C_MUTED: Color = Color::from_rgb(0.56, 0.63, 0.74);
-const C_MUTED_2: Color = Color::from_rgb(0.44, 0.52, 0.64);
-const C_CYAN: Color = Color::from_rgb(0.22, 0.74, 0.97);
-const C_GREEN: Color = Color::from_rgb(0.20, 0.83, 0.60);
-const C_AMBER: Color = Color::from_rgb(0.98, 0.75, 0.14);
-const C_RED: Color = Color::from_rgb(0.98, 0.44, 0.52);
-const C_VIOLET: Color = Color::from_rgb(0.65, 0.55, 0.98);
+// Neutral dark palette: minimal blue cast, unified across sidebar and pages.
+const C_BG: Color = Color::from_rgb(0.070, 0.072, 0.077);
+const C_PANEL: Color = Color::from_rgb(0.108, 0.111, 0.118);
+const C_PANEL_2: Color = Color::from_rgb(0.141, 0.145, 0.154);
+const C_BORDER: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.10);
+const C_TEXT: Color = Color::from_rgb(0.910, 0.916, 0.925);
+const C_MUTED: Color = Color::from_rgb(0.608, 0.624, 0.646);
+const C_MUTED_2: Color = Color::from_rgb(0.447, 0.467, 0.494);
+const C_ACCENT: Color = Color::from_rgb(0.30, 0.78, 0.74);
+const C_CYAN: Color = Color::from_rgb(0.30, 0.78, 0.74);
+const C_GREEN: Color = Color::from_rgb(0.29, 0.76, 0.55);
+const C_AMBER: Color = Color::from_rgb(0.93, 0.72, 0.24);
+const C_RED: Color = Color::from_rgb(0.92, 0.43, 0.46);
+const C_VIOLET: Color = Color::from_rgb(0.66, 0.58, 0.92);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -40,6 +47,7 @@ enum Tab {
     Limits,
     Processes,
     History,
+    Settings,
 }
 
 impl Tab {
@@ -49,6 +57,7 @@ impl Tab {
             Tab::Limits => "当前限制",
             Tab::Processes => "保活进程",
             Tab::History => "历史记录",
+            Tab::Settings => "通知设置",
         }
     }
 
@@ -58,6 +67,7 @@ impl Tab {
             Tab::Limits => "已施加的 cgroup 限制",
             Tab::Processes => "选择要保护的进程",
             Tab::History => "事件时间线与趋势",
+            Tab::Settings => "配置用户 setting.json",
         }
     }
 
@@ -67,6 +77,7 @@ impl Tab {
             Tab::Limits => "当前限制",
             Tab::Processes => "保活进程",
             Tab::History => "历史记录",
+            Tab::Settings => "通知设置",
         }
     }
 
@@ -76,6 +87,7 @@ impl Tab {
             Tab::Limits => "查看保活模式实际写入的资源限制",
             Tab::Processes => "配置并选择需要保护的关键进程（由 daemon 写入系统配置）",
             Tab::History => "回顾触发事件与资源压力变化",
+            Tab::Settings => "配置当前用户的桌面通知行为（setting.json）",
         }
     }
 }
@@ -99,6 +111,13 @@ enum Message {
     SaveProcesses,
     Saved(Result<String, String>),
     RangeSelected(usize),
+    NotifyEnabled(bool),
+    NotifyDesktop(bool),
+    NotifyEngage(bool),
+    NotifyRelease(bool),
+    SaveNotify,
+    ReloadNotify,
+    NotifySaved(Result<PathBuf, String>),
 }
 
 struct Feedback {
@@ -130,11 +149,19 @@ struct App {
     processes_inflight: bool,
     last_history: Instant,
     last_processes: Instant,
+    notify: NotifySettings,
+    notify_path: PathBuf,
+    notify_exists: bool,
+    notify_dirty: bool,
+    notify_saving: bool,
+    notify_feedback: Option<Feedback>,
+    notify_error: Option<String>,
 }
 
 impl App {
     fn new() -> (Self, Task<Message>) {
         let now = Instant::now();
+        let loaded_settings = settings::load();
         let state = Self {
             tab: Tab::Overview,
             status: None,
@@ -159,6 +186,13 @@ impl App {
             processes_inflight: true,
             last_history: now,
             last_processes: now,
+            notify: loaded_settings.settings,
+            notify_path: loaded_settings.path,
+            notify_exists: loaded_settings.exists,
+            notify_dirty: false,
+            notify_saving: false,
+            notify_feedback: None,
+            notify_error: loaded_settings.error,
         };
         let tasks = Task::batch([
             Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded),
@@ -248,6 +282,14 @@ impl App {
             }
             Message::Tab(tab) => {
                 self.tab = tab;
+                if tab == Tab::Settings && !self.notify_dirty {
+                    let loaded = settings::load();
+                    self.notify = loaded.settings;
+                    self.notify_path = loaded.path;
+                    self.notify_exists = loaded.exists;
+                    self.notify_error = loaded.error;
+                    self.notify_feedback = None;
+                }
                 let mut tasks = Vec::new();
                 if tab == Tab::History && !self.history_inflight {
                     self.history_inflight = true;
@@ -395,6 +437,71 @@ impl App {
                 self.range_idx = idx;
                 Task::none()
             }
+            Message::NotifyEnabled(value) => {
+                self.notify.enabled = value;
+                self.notify_dirty = true;
+                self.notify_feedback = None;
+                Task::none()
+            }
+            Message::NotifyDesktop(value) => {
+                self.notify.desktop = value;
+                self.notify_dirty = true;
+                self.notify_feedback = None;
+                Task::none()
+            }
+            Message::NotifyEngage(value) => {
+                self.notify.on_engage = value;
+                self.notify_dirty = true;
+                self.notify_feedback = None;
+                Task::none()
+            }
+            Message::NotifyRelease(value) => {
+                self.notify.on_release = value;
+                self.notify_dirty = true;
+                self.notify_feedback = None;
+                Task::none()
+            }
+            Message::ReloadNotify => {
+                let loaded = settings::load();
+                self.notify = loaded.settings;
+                self.notify_path = loaded.path;
+                self.notify_exists = loaded.exists;
+                self.notify_error = loaded.error;
+                self.notify_dirty = false;
+                self.notify_feedback = None;
+                Task::none()
+            }
+            Message::SaveNotify => {
+                if self.notify_saving {
+                    return Task::none();
+                }
+                self.notify_saving = true;
+                self.notify_feedback = None;
+                let settings = self.notify;
+                Task::perform(
+                    async move { settings::save(&settings) },
+                    Message::NotifySaved,
+                )
+            }
+            Message::NotifySaved(result) => {
+                self.notify_saving = false;
+                match result {
+                    Ok(path) => {
+                        self.notify_path = path.clone();
+                        self.notify_exists = true;
+                        self.notify_dirty = false;
+                        self.notify_error = None;
+                        self.notify_feedback = Some(Feedback {
+                            ok: true,
+                            text: format!("已保存通知设置到 {}", path.display()),
+                        });
+                    }
+                    Err(e) => {
+                        self.notify_feedback = Some(Feedback { ok: false, text: e });
+                    }
+                }
+                Task::none()
+            }
         }
     }
 
@@ -402,7 +509,7 @@ impl App {
         let sidebar = container(
             column![
                 row![
-                    container(text("◆").size(22).color(Color::from_rgb(0.02, 0.10, 0.18)))
+                    container(text("◆").size(20).color(Color::from_rgb(0.06, 0.08, 0.08)))
                         .padding([6, 9])
                         .style(mark_style),
                     column![
@@ -418,27 +525,15 @@ impl App {
                 self.nav_button(Tab::Limits),
                 self.nav_button(Tab::Processes),
                 self.nav_button(Tab::History),
+                self.nav_button(Tab::Settings),
                 space::vertical().height(Fill),
-                container(
-                    column![
-                        text("OPEN SOURCE").size(10).color(C_CYAN),
-                        text("Apache-2.0").size(13).color(C_TEXT),
-                        text("github.com/STHUDY/vitalguard-rs")
-                            .size(10)
-                            .color(C_MUTED_2),
-                    ]
-                    .spacing(3)
-                )
-                .padding(12)
-                .width(Fill)
-                .style(footer_style),
-                space::vertical().height(8),
                 row![
                     text("vitalguard-rs-gui").size(10).color(C_MUTED_2),
                     space::horizontal().width(Fill),
-                    text("Iced").size(10).color(C_MUTED_2),
+                    text("v0.1.2").size(10).color(C_MUTED_2),
                 ]
-                .width(Fill),
+                .width(Fill)
+                .padding([4, 4]),
             ]
             .spacing(6)
             .height(Fill),
@@ -453,19 +548,25 @@ impl App {
             Tab::Limits => self.view_limits(),
             Tab::Processes => self.view_processes(),
             Tab::History => self.view_history(),
+            Tab::Settings => self.view_settings(),
         };
 
         let main = column![
             self.view_topbar(),
             container(scrollable(container(content).padding([4, 20]).width(Fill)))
                 .height(Fill)
-                .width(Fill),
+                .width(Fill)
+                .style(main_content_style),
             self.view_statusbar(),
         ]
         .width(Fill)
         .height(Fill);
 
-        row![sidebar, main].height(Fill).width(Fill).into()
+        container(row![sidebar, main].height(Fill).width(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(root_style)
+            .into()
     }
 
     fn nav_button(&self, tab: Tab) -> El<'_> {
@@ -512,22 +613,26 @@ impl App {
         .padding([6, 11])
         .style(move |_| pill_style(pill_tone));
 
-        row![
-            column![
-                text(self.tab.title()).size(22).color(C_TEXT),
-                text(self.tab.subtitle()).size(12.5).color(C_MUTED),
+        container(
+            row![
+                column![
+                    text(self.tab.title()).size(22).color(C_TEXT),
+                    text(self.tab.subtitle()).size(12.5).color(C_MUTED),
+                ]
+                .spacing(3),
+                space::horizontal().width(Fill),
+                pill,
+                button(text("刷新").size(12).color(C_TEXT))
+                    .padding([7, 12])
+                    .style(secondary_button)
+                    .on_press(Message::Refresh),
             ]
-            .spacing(3),
-            space::horizontal().width(Fill),
-            pill,
-            button(text("刷新").size(12).color(C_TEXT))
-                .padding([7, 12])
-                .style(secondary_button)
-                .on_press(Message::Refresh),
-        ]
+            .align_y(Alignment::Center)
+            .width(Fill),
+        )
         .padding([16, 24])
-        .align_y(Alignment::Center)
         .width(Fill)
+        .style(topbar_style)
         .into()
     }
 
@@ -1241,7 +1346,7 @@ impl App {
                         "保存并应用"
                     })
                     .size(12)
-                    .color(Color::from_rgb(0.02, 0.08, 0.14)),
+                    .color(Color::from_rgb(0.06, 0.08, 0.08)),
                 )
                 .padding([8, 14])
                 .style(primary_button)
@@ -1444,6 +1549,200 @@ impl App {
             );
         }
         col = col.push(card(base_col));
+        col.into()
+    }
+
+    fn view_settings(&self) -> El<'_> {
+        let mut col = column![].spacing(14).width(Fill);
+
+        let exists_label = if self.notify_exists {
+            "文件已存在"
+        } else {
+            "文件尚未创建"
+        };
+        col = col.push(
+            container(
+                row![
+                    column![
+                        text("PER-USER SETTINGS").size(11).color(C_ACCENT),
+                        text("通知设置").size(21).color(C_TEXT),
+                        text("配置当前用户桌面通知行为；保存后直接写入你的用户配置文件，下次守护进程触发事件时生效。")
+                            .size(12)
+                            .color(C_MUTED),
+                    ]
+                    .spacing(4)
+                    .width(Fill),
+                    column![
+                        text(exists_label).size(12).color(C_TEXT),
+                        text(if self.notify_dirty { "有未保存修改" } else { "已与磁盘同步" })
+                            .size(11.5)
+                            .color(if self.notify_dirty { C_AMBER } else { C_MUTED }),
+                    ]
+                    .spacing(4)
+                    .align_x(Alignment::End),
+                ]
+                .spacing(18)
+                .align_y(Alignment::Center),
+            )
+            .padding([18, 20])
+            .width(Fill)
+            .style(|_| hero_style(false)),
+        );
+
+        col = col.push(
+            container(
+                column![
+                    text(format!("配置文件：{}", self.notify_path.display()))
+                        .size(12)
+                        .color(C_TEXT)
+                        .font(Font::MONOSPACE),
+                    text("属于用户设置，由 GUI 以当前用户身份读写（不会写入 /etc，也不需要 root 权限）。daemon 只读取 notify 中的布尔开关，不会执行文件中的任何命令。")
+                        .size(11.5)
+                        .color(C_MUTED),
+                ]
+                .spacing(4),
+            )
+            .padding([10, 13])
+            .width(Fill)
+            .style(|_| notice_style(C_ACCENT)),
+        );
+
+        if let Some(err) = &self.notify_error {
+            col = col.push(
+                container(text(err.clone()).size(12).color(C_RED))
+                    .padding([10, 13])
+                    .width(Fill)
+                    .style(|_| notice_style(C_RED)),
+            );
+        }
+        if let Some(feedback) = &self.notify_feedback {
+            let ok = feedback.ok;
+            col = col.push(
+                container(text(feedback.text.clone()).size(12).color(if ok {
+                    C_GREEN
+                } else {
+                    C_RED
+                }))
+                .padding([10, 13])
+                .width(Fill)
+                .style(move |_| notice_style(if ok { C_GREEN } else { C_RED })),
+            );
+        }
+
+        let master = container(
+            row![
+                column![
+                    text("启用桌面通知").size(13.5).color(C_TEXT),
+                    text("总开关。关闭后无论下面如何设置，daemon 都不会发送通知。")
+                        .size(11.5)
+                        .color(C_MUTED_2),
+                ]
+                .spacing(3)
+                .width(Fill),
+                checkbox(self.notify.enabled)
+                    .on_toggle(Message::NotifyEnabled)
+                    .size(16),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        )
+        .padding([12, 14])
+        .width(Fill)
+        .style(row_box_style);
+
+        let event_rows = container(
+            column![
+                checkbox(self.notify.desktop)
+                    .label("发送桌面通知（通过 notify-send 显示到当前桌面会话）")
+                    .on_toggle(Message::NotifyDesktop)
+                    .size(15)
+                    .text_size(12.5),
+                checkbox(self.notify.on_engage)
+                    .label("进入保活并施加限制时通知")
+                    .on_toggle(Message::NotifyEngage)
+                    .size(15)
+                    .text_size(12.5),
+                checkbox(self.notify.on_release)
+                    .label("退出保活并还原限制时通知")
+                    .on_toggle(Message::NotifyRelease)
+                    .size(15)
+                    .text_size(12.5),
+            ]
+            .spacing(10),
+        )
+        .padding([12, 14])
+        .width(Fill)
+        .style(row_box_style);
+
+        let actions = row![
+            button(
+                text(if self.notify_saving {
+                    "保存中…"
+                } else {
+                    "保存设置"
+                })
+                .size(12)
+                .color(Color::from_rgb(0.06, 0.08, 0.08)),
+            )
+            .padding([8, 14])
+            .style(primary_button)
+            .on_press_maybe(if !self.notify_saving {
+                Some(Message::SaveNotify)
+            } else {
+                None
+            }),
+            button(text("重新读取").size(12).color(C_TEXT))
+                .padding([8, 12])
+                .style(secondary_button)
+                .on_press(Message::ReloadNotify),
+            if self.notify_dirty {
+                badge("有未保存修改", C_AMBER)
+            } else {
+                space::horizontal().width(0).into()
+            },
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        col =
+            col.push(card(
+                column![
+                text("通知选项").size(14).color(C_TEXT),
+                text("写入 setting.json 的 notify 对象：enabled / desktop / on_engage / on_release")
+                    .size(11.5)
+                    .color(C_MUTED_2),
+                space::vertical().height(8),
+                master,
+                space::vertical().height(10),
+                event_rows,
+                space::vertical().height(12),
+                actions,
+            ]
+                .spacing(4)
+                .width(Fill),
+            ));
+
+        col = col.push(card(
+            column![
+                text("说明").size(14).color(C_TEXT),
+                text("• 通知由 root 守护进程扫描 /run/user/*/bus 后，以对应用户身份调用 notify-send 发送。")
+                    .size(11.5)
+                    .color(C_MUTED),
+                text("• 需要系统已安装 libnotify（提供 notify-send 命令）且该用户有活跃的图形桌面会话。")
+                    .size(11.5)
+                    .color(C_MUTED),
+                text("• 如果 setting.json 缺失或不是合法 JSON，daemon 会静默禁用该用户的通知；在这里保存一次即可生成合法文件。")
+                    .size(11.5)
+                    .color(C_MUTED),
+                text("• 保存时会保留文件中其他未知字段；“重新读取”会丢弃未保存的修改并从磁盘恢复。")
+                    .size(11.5)
+                    .color(C_MUTED),
+            ]
+            .spacing(6)
+            .width(Fill),
+        ));
+
         col.into()
     }
 
@@ -2150,9 +2449,30 @@ fn panel_style(_theme: &Theme) -> container::Style {
     }
 }
 
+fn root_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(C_BG.into()),
+        ..Default::default()
+    }
+}
+
+fn main_content_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(C_BG.into()),
+        ..Default::default()
+    }
+}
+
+fn topbar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(C_BG.into()),
+        ..Default::default()
+    }
+}
+
 fn sidebar_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Color::from_rgb(0.035, 0.055, 0.102).into()),
+        background: Some(C_BG.into()),
         border: Border {
             color: C_BORDER,
             width: 1.0,
@@ -2164,7 +2484,7 @@ fn sidebar_style(_theme: &Theme) -> container::Style {
 
 fn statusbar_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Color::from_rgb(0.027, 0.047, 0.086).into()),
+        background: Some(C_BG.into()),
         border: Border {
             color: C_BORDER,
             width: 1.0,
@@ -2174,23 +2494,11 @@ fn statusbar_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn footer_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(C_PANEL_2.into()),
-        border: Border {
-            color: C_BORDER,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
 fn mark_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(C_CYAN.into()),
+        background: Some(C_ACCENT.into()),
         border: Border {
-            color: C_CYAN,
+            color: C_ACCENT,
             width: 0.0,
             radius: 10.0.into(),
         },
@@ -2224,9 +2532,9 @@ fn notice_style(tone: Color) -> container::Style {
 
 fn info_box_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Color::from_rgba(0.22, 0.74, 0.97, 0.06).into()),
+        background: Some(Color::from_rgba(0.30, 0.78, 0.74, 0.06).into()),
         border: Border {
-            color: Color::from_rgba(0.22, 0.74, 0.97, 0.2),
+            color: Color::from_rgba(0.30, 0.78, 0.74, 0.2),
             width: 1.0,
             radius: 9.0.into(),
         },
@@ -2248,9 +2556,9 @@ fn row_box_style(_theme: &Theme) -> container::Style {
 
 fn row_selected_style() -> container::Style {
     container::Style {
-        background: Some(Color::from_rgba(0.22, 0.74, 0.97, 0.09).into()),
+        background: Some(Color::from_rgba(0.30, 0.78, 0.74, 0.09).into()),
         border: Border {
-            color: Color::from_rgba(0.22, 0.74, 0.97, 0.22),
+            color: Color::from_rgba(0.30, 0.78, 0.74, 0.22),
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -2262,7 +2570,7 @@ fn hero_style(active: bool) -> container::Style {
     container::Style {
         background: Some(
             if active {
-                Color::from_rgb(0.09, 0.12, 0.16)
+                Color::from_rgb(0.145, 0.128, 0.098)
             } else {
                 C_PANEL_2
             }
@@ -2286,9 +2594,9 @@ fn nav_button_style(_theme: &Theme, status: button::Status, active: bool) -> but
     button::Style {
         background: Some(
             if active {
-                Color::from_rgba(0.22, 0.74, 0.97, 0.15)
+                C_PANEL_2
             } else if hovered {
-                Color::from_rgba(0.58, 0.64, 0.72, 0.08)
+                Color::from_rgba(1.0, 1.0, 1.0, 0.05)
             } else {
                 Color::TRANSPARENT
             }
@@ -2297,7 +2605,7 @@ fn nav_button_style(_theme: &Theme, status: button::Status, active: bool) -> but
         text_color: C_TEXT,
         border: Border {
             color: if active {
-                Color::from_rgba(0.22, 0.74, 0.97, 0.28)
+                Color::from_rgba(0.30, 0.78, 0.74, 0.45)
             } else {
                 Color::TRANSPARENT
             },
@@ -2310,8 +2618,8 @@ fn nav_button_style(_theme: &Theme, status: button::Status, active: bool) -> but
 
 fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.49, 0.83, 0.98),
-        button::Status::Disabled => Color::from_rgba(0.22, 0.74, 0.97, 0.35),
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.42, 0.86, 0.82),
+        button::Status::Disabled => Color::from_rgba(0.30, 0.78, 0.74, 0.35),
         button::Status::Active => C_CYAN,
     };
     button::Style {
@@ -2333,7 +2641,7 @@ fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
             if hovered {
                 Color::from_rgba(0.22, 0.74, 0.97, 0.14)
             } else {
-                Color::from_rgba(0.06, 0.09, 0.16, 0.75)
+                Color::from_rgba(0.14, 0.145, 0.155, 0.92)
             }
             .into(),
         ),
@@ -2377,7 +2685,7 @@ fn range_button_style(_theme: &Theme, status: button::Status, active: bool) -> b
             } else if hovered {
                 Color::from_rgba(0.58, 0.64, 0.72, 0.09)
             } else {
-                Color::from_rgba(0.06, 0.09, 0.16, 0.6)
+                Color::from_rgba(0.12, 0.125, 0.135, 0.85)
             }
             .into(),
         ),
@@ -2648,11 +2956,25 @@ fn load_cjk_font() -> Option<Vec<u8>> {
     None
 }
 
+fn app_theme() -> Theme {
+    Theme::custom(
+        "vitalguard-neutral",
+        Palette {
+            background: C_BG,
+            text: C_TEXT,
+            primary: C_ACCENT,
+            success: C_GREEN,
+            warning: C_AMBER,
+            danger: C_RED,
+        },
+    )
+}
+
 fn main() -> iced::Result {
     let mut app = iced::application(App::new, App::update, App::view)
         .title("vitalguard-rs")
         .subscription(App::subscription)
-        .theme(|_: &App| Theme::TokyoNightStorm)
+        .theme(|_: &App| app_theme())
         .window_size(Size::new(1240.0, 820.0))
         .window(iced::window::Settings {
             size: Size::new(1240.0, 820.0),

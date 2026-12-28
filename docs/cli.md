@@ -147,7 +147,7 @@ log_level = "info"                 # error | warn | info | debug | trace
 language = "auto"                  # auto（按 LC_ALL/LC_MESSAGES/LANG 检测）| en | zh-CN
 socket = "/run/vitalguard-rs.sock"
 state_dir = "/run/vitalguard-rs"      # 存放 survival-journal.json（以及规划中的 daemon.lock）
-gui_config_path = "/etc/vitalguard-rs/50-gui.toml"  # GUI 选择保活进程后由 daemon 写入的专用配置
+gui_config_path = "/etc/vitalguard-rs/50-gui.toml"  # GUI 保存进程策略/保活参数时由 daemon 写入的专用配置
 dry_run = false
 
 [monitor]

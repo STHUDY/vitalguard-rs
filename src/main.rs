@@ -234,7 +234,7 @@ impl ParamField {
             Self::ReleaseMarginPct => "释放需高于触发阈值 1.5%×总内存（迟滞）",
             Self::ReleasePressurePct => "PSI 需降到触发阈值的此比例以下才算 calm",
             Self::MaxOffenders => {
-                "关闭动态开关时固定为此数量；动态模式下有效上限 = max(此值, 核数/2 且 2–8)，实际数量按候选负载覆盖率自动决定（覆盖 80% 候选负载）"
+                "关闭动态开关时固定为此数量；动态模式下有效上限 = max(此值, 核数/2 且 2–8)，保活开始先限制 1 个，压力持续时每 5 秒增加 1 个非保护重负载进程，直到上限或没有更多候选"
             }
             Self::ReserveCpus => "为系统/SSH 保留的 CPU 核数",
             Self::IoReadMiB => "offender 读带宽上限（MiB/s）",
@@ -3432,7 +3432,7 @@ impl App {
                         .size(15)
                         .text_size(12.5),
                     checkbox(self.enable_dynamic_offenders)
-                        .label("启用动态最大限制对象数（按 CPU 核数扩展上限，并按候选负载覆盖率自动决定实际数量，避免固定 Top-3 轮换）")
+                        .label("启用动态最大限制对象数（按 CPU 核数扩展上限，压力持续时逐步增加被限制的非保护重负载进程，已选成员不轮换）")
                         .on_toggle(Message::ToggleDynamicOffenders)
                         .size(15)
                         .text_size(12.5),

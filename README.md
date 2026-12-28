@@ -25,6 +25,18 @@
 - **通知设置**：以当前用户身份读写 `~/.config/vitalguard-rs/setting.json`，配置总开关、桌面通知、进入保活/退出还原通知；保存时保留其它未知字段，并支持重新读取；
 - 仅当对应页面可见时轮询历史/进程数据（10 秒），状态每秒刷新；中文界面自动加载系统 CJK 字体。
 
+## 图标与桌面集成
+
+图标位于 `assets/`（`icon.svg`、`icon.png` 及 16–256px 各尺寸 PNG）；GUI 启动时会把 256×256 RGBA 图标设置为窗口图标，并设置 Wayland `application_id` / X11 `WM_CLASS` 为 `vitalguard-rs-gui`。
+
+在 Wayland/KDE 等桌面中，任务栏图标需要通过 `.desktop` 文件和图标主题匹配。安装到当前用户的 `~/.local/share`（不需要 root）：
+
+```bash
+./scripts/install-desktop.sh /home/sthudy/Project/Rust/vitalguard-rs/dist/vitalguard-rs-gui
+```
+
+脚本会把各尺寸图标安装到 `~/.local/share/icons/hicolor/.../apps/vitalguard-rs-gui.*`，并生成 `~/.local/share/applications/vitalguard-rs-gui.desktop`，之后任务栏、应用菜单和窗口切换器都会显示图标。
+
 ## 构建
 
 要求：

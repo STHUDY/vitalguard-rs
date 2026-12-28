@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=vitalguard-rs
+GenericName=System Guardian
+Comment=Desktop GUI for vitalguard-rs
+Exec=vitalguard-rs-gui
+TryExec=vitalguard-rs-gui
+Icon=vitalguard-rs-gui
+Terminal=false
+Categories=System;Monitor;
+Keywords=vitalguard;guard;monitor;survival;cgroup;
+StartupNotify=false
+StartupWMClass=vitalguard-rs-gui

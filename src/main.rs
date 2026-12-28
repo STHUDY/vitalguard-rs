@@ -3016,6 +3016,11 @@ fn app_theme() -> Theme {
     )
 }
 
+fn window_icon() -> Option<window::Icon> {
+    const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-256.rgba");
+    window::icon::from_rgba(ICON_RGBA.to_vec(), 256, 256).ok()
+}
+
 fn main() -> iced::Result {
     // Prefer Vulkan for GPU rendering. Without this, wgpu initializes its GL
     // backend on Wayland and panics inside khronos-egl when EGL is unavailable.
@@ -3028,6 +3033,10 @@ fn main() -> iced::Result {
     }
 
     let mut app = iced::application(App::new, App::update, App::view)
+        .settings(iced::Settings {
+            id: Some("vitalguard-rs-gui".to_string()),
+            ..Default::default()
+        })
         .title("vitalguard-rs")
         .subscription(App::subscription)
         .theme(|_: &App| app_theme())
@@ -3036,6 +3045,11 @@ fn main() -> iced::Result {
             size: Size::new(1240.0, 820.0),
             min_size: Some(Size::new(960.0, 640.0)),
             decorations: false,
+            icon: window_icon(),
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "vitalguard-rs-gui".to_string(),
+                ..Default::default()
+            },
             ..Default::default()
         });
     if let Some(font) = load_cjk_font() {

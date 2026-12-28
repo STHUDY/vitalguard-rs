@@ -1280,38 +1280,44 @@ fn build_offender_specs(
         .unwrap_or(0);
     let cores_f = cores.max(1) as f64;
     let allowed_total = (cores_f - cfg.reserve_cpus).max(cores_f * 0.5).min(cores_f);
-    let per_core = (allowed_total / count as f64).clamp(0.1, cores_f);
-    let quota = ((per_core * 100_000.0).round() as u64).clamp(10_000, (cores_f * 100_000.0) as u64);
 
-    let reserve = cfg
-        .mem_available_min_bytes
-        .max((total_mem as f64 * cfg.mem_available_min_ratio) as u64);
-    let available = snapshot
-        .memory
-        .map(|m| m.available_kb.saturating_mul(1024))
-        .unwrap_or(0);
-    let current_mems: Vec<u64> = members
+    // CPU quota is shared proportionally to each offender's current CPU load
+    // (with a small per-offender floor). Equal splitting across many offenders
+    // would starve a heavy app (e.g. 25 offenders -> 0.76 core each); weighted
+    // sharing keeps the total CPU budget while letting heavy apps retain a
+    // proportionate share.
+    let cpu_usages: Vec<f64> = members
         .iter()
-        .map(|cg| cg.memory_current.unwrap_or(0))
+        .map(|cg| cg.cpu_pct.unwrap_or(0.0).max(0.0))
         .collect();
-    let sum_current: u64 = current_mems.iter().copied().fold(0u64, u64::saturating_add);
-    let floor_total = cfg.offender_memory_min_bytes.saturating_mul(count as u64);
-    let avail_budget = sum_current
-        .saturating_add(available)
-        .saturating_sub(reserve);
-    let ratio_budget = (total_mem as f64 * cfg.offender_memory_ratio) as u64;
-    let cap_total = avail_budget
-        .max(floor_total)
-        .min(ratio_budget.max(floor_total));
-    let per_offender_caps: Vec<u64> = current_mems
+    let sum_cpu: f64 = cpu_usages.iter().sum();
+    let quotas: Vec<u64> = cpu_usages
         .iter()
-        .map(|&cur| {
-            let share = if sum_current > 0 {
-                ((cap_total as u128 * cur as u128) / sum_current as u128) as u64
+        .map(|&cpu| {
+            let share = if sum_cpu > 0.0 {
+                allowed_total * (cpu / sum_cpu)
             } else {
-                cap_total / count as u64
+                allowed_total / count as f64
             };
-            share.max(cfg.offender_memory_min_bytes)
+            let effective = share.clamp(0.1, cores_f);
+            ((effective * 100_000.0).round() as u64).clamp(10_000, (cores_f * 100_000.0) as u64)
+        })
+        .collect();
+
+    // Memory caps are growth ceilings above each offender's live usage, never
+    // below it: setting memory.high under live usage forces synchronous
+    // reclaim and freezes that application (especially with swap full).
+    // The aggregate app.slice budget separately bounds total desktop growth.
+    let ratio_budget = (total_mem as f64 * cfg.offender_memory_ratio) as u64;
+    let memory_highs: Vec<u64> = members
+        .iter()
+        .map(|cg| {
+            let current = cg.memory_current.unwrap_or(0);
+            let headroom = (current / 20).max(16 * 1024 * 1024);
+            let target = current
+                .saturating_add(headroom)
+                .max(cfg.offender_memory_min_bytes);
+            target.min(ratio_budget.max(current))
         })
         .collect();
 
@@ -1328,8 +1334,9 @@ fn build_offender_specs(
 
     members
         .iter()
-        .zip(per_offender_caps)
-        .map(|(&cg, memory_high)| {
+        .zip(quotas)
+        .zip(memory_highs)
+        .map(|((&cg, quota), memory_high)| {
             let memory_max = if cfg.enable_memory_max {
                 Some((memory_high as f64 * cfg.memory_max_ratio) as u64)
             } else {
@@ -2625,11 +2632,28 @@ mod tests {
         assert!(offenders.contains(&"/system.slice/aliyun.service"));
         assert!(!offenders.iter().any(|p| p.contains("ssh.service")));
         assert!(!offenders.iter().any(|p| p.contains("idle.service")));
-        // On 2 cores with reserve 1 and 2 offenders: 0.5 core each = 50000 usec.
+        // CPU quota is weighted by current CPU usage: session-1 (190%) gets
+        // most of the 1-core allowed budget, aliyun (3%) gets the 0.1-core floor.
+        let session = step
+            .offenders
+            .iter()
+            .find(|o| o.cgroup.as_str() == "/user.slice/user-0.slice/session-1.scope")
+            .unwrap();
+        let aliyun = step
+            .offenders
+            .iter()
+            .find(|o| o.cgroup.as_str() == "/system.slice/aliyun.service")
+            .unwrap();
+        assert!(session.cpu_quota_usec > 90_000);
+        assert_eq!(aliyun.cpu_quota_usec, 10_000);
         for o in &step.offenders {
-            assert_eq!(o.cpu_quota_usec, 50_000);
             assert_eq!(o.cpu_period_usec, 100_000);
             assert!(o.memory_high_bytes >= cfg.offender_memory_min_bytes);
+            // memory.high is a growth ceiling, never below live usage.
+            assert!(
+                o.memory_high_bytes >= o.memory_current_bytes,
+                "memory.high must not force immediate reclaim"
+            );
             assert!(o.io.is_some());
         }
     }

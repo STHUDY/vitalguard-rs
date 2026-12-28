@@ -311,7 +311,7 @@ pub fn save_protection_settings(
         validate_survival(survival)?;
     }
     let mut file = read_gui_file(path);
-    // A process rule must not be marked as both "保护名单" and "优先限制".
+    // A process rule must not be marked as both "保护" and "优先限制".
     // Validate the effective merged lists, including the case where only one
     // of the two lists is being updated.
     let final_critical: &[String] = normalized
@@ -333,9 +333,7 @@ pub fn save_protection_settings(
         .iter()
         .find(|t| final_critical.iter().any(|c| c == *t))
     {
-        return Err(format!(
-            "进程规则 `{dup}` 不能同时设为“保护名单”和“优先限制”"
-        ));
+        return Err(format!("进程规则 `{dup}` 不能同时设为“保护”和“优先限制”"));
     }
     if let Some(normalized) = &normalized {
         file.protection.critical_processes = normalized.clone();
@@ -488,9 +486,7 @@ pub fn save_process_rules_in_file(
     let critical = validate_processes(critical_processes.iter().cloned())?;
     let throttle = validate_processes(throttle_processes.iter().cloned())?;
     if let Some(dup) = throttle.iter().find(|t| critical.contains(t)) {
-        return Err(format!(
-            "进程规则 `{dup}` 不能同时设为“保护名单”和“优先限制”"
-        ));
+        return Err(format!("进程规则 `{dup}` 不能同时设为“保护”和“优先限制”"));
     }
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,

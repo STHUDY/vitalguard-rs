@@ -1,6 +1,6 @@
 [package]
 name = "vitalguard-rs-gui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Native desktop GUI for vitalguard-rs using Iced"
 license = "Apache-2.0"

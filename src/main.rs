@@ -3427,7 +3427,7 @@ impl App {
                 column![
                     text("限制开关").size(12.5).color(C_CYAN),
                     checkbox(self.enable_aggregate_budget)
-                        .label("启用 app.slice 聚合预算（对整个桌面应用集合施加 memory.high / swap.max，持续高压时每 2s 收紧）")
+                        .label("启用 app.slice 聚合预算（给整个桌面应用集合设置 memory.high / swap.max 增长上限；上限始终高于当前实际用量+余量，避免强制回收导致所有窗口卡死）")
                         .on_toggle(Message::ToggleAggregateBudget)
                         .size(15)
                         .text_size(12.5),

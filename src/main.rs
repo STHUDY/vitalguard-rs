@@ -2290,7 +2290,7 @@ impl App {
         } else {
             off_col = off_col.push(table_header(vec![
                 ("资源组 (cgroup)", 36),
-                ("CPU 配额", 16),
+                ("CPU 上限 / 权重", 16),
                 ("memory.high", 15),
                 ("memory.max", 15),
                 ("I/O 限制", 18),
@@ -5371,10 +5371,9 @@ fn offender_row<'a>(off: &'a OffenderStatus) -> El<'a> {
         mono_el(truncate(&off.cgroup, 76), 36),
         mono_el(
             format!(
-                "{}（{}/{}）",
+                "{} / w{}",
                 format_cpu_quota(off.cpu_quota_usec, off.cpu_period_usec),
-                off.cpu_quota_usec,
-                off.cpu_period_usec
+                off.cpu_weight
             ),
             16,
         ),

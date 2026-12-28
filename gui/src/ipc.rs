@@ -85,8 +85,31 @@ pub fn save_protection_settings(
     run_authenticated_helper(&payload)
 }
 
+fn verify_helper_executable(exe: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(exe).map_err(|e| format!("无法检查 GUI 可执行文件权限: {e}"))?;
+    if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "出于安全考虑，管理员认证只允许使用系统安装的 vitalguard-rs-gui（由 root 拥有且普通用户不可修改）；当前可执行文件 {} 可被普通用户修改。请安装 vitalguard-rs-gui 软件包，并从应用菜单或 /usr/bin/vitalguard-rs-gui 启动。",
+            exe.display()
+        ));
+    }
+    if let Some(parent) = exe.parent() {
+        let pmeta =
+            std::fs::metadata(parent).map_err(|e| format!("无法检查 GUI 所在目录权限: {e}"))?;
+        if pmeta.uid() != 0 || (pmeta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "出于安全考虑，管理员认证只允许从 root 拥有且不可被普通用户修改的目录运行 GUI；当前目录 {} 不满足要求。请安装 vitalguard-rs-gui 软件包后从 /usr/bin/vitalguard-rs-gui 启动。",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_authenticated_helper(payload: &str) -> Result<String, String> {
     let exe = env::current_exe().map_err(|e| format!("无法定位当前 GUI 可执行文件: {e}"))?;
+    verify_helper_executable(&exe)?;
     let socket = socket_path();
     let mut child = Command::new("pkexec")
         .arg(&exe)

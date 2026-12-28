@@ -339,7 +339,7 @@ full avg10=0.05 avg60=0.06 avg300=1.48 total=33228883
   - `read_bps + write_bps >= offender_min_io_bps=10 MiB/s`；
   - 内存触发时 `memory.current >= max(offender_min_memory_bytes=16 MiB, memory_trigger_ratio=5% × MemTotal)`（避免把只是常驻内存、CPU/IO 空闲的服务当成 offender）。
 - 排序得分：`cpu_pct/100 + io_bps/50MiB + memory_current/256MiB`（内存触发时优先按 `memory.current` 降序，再按综合得分）。
-- **动态最大 offender 数**（`dynamic_max_offenders=true` 默认）：有效上限 `cap = max(max_offenders, clamp(cores/2, 2, 8))`；按排序后的候选累计贡献（内存触发按内存占用，否则按综合得分）选取覆盖候选总量 80% 的最重 cgroup，数量在 1..=cap 之间自动决定。这样一两个绝对主导的进程不会被额外轻负载进程拖入，而多个相近重负载进程会一起被限制，减少固定 Top-3 边界轮换；关闭开关则严格按 `max_offenders` 固定数量截取。
+- **动态最大 offender 数（渐进增加成员）**（`dynamic_max_offenders=true` 默认）：有效上限 `cap = max(max_offenders, clamp(cores/2, 2, 8))`。进入保活时先只限制排序最靠前的 1 个非保护重负载 cgroup；只要压力持续，每 5 秒从候选中再选 1 个当前最重的非保护 cgroup 加入限制集合，直到达到 `cap` 或没有更多合格候选。已加入的成员只要 cgroup 仍存在且未被保护，就不会因排名变化被替换（仅在 cgroup 消失/变为受保护时移除并按同样节奏补位），因此不会出现 3↔4↔5 的目标轮换。候选排序：优先限制（bulk）优先，内存触发时按 `memory.current` 降序，否则按综合得分降序；CPU 总配额与 offender 内存总预算在所有成员之间共享，成员越多单个上限越平滑。关闭开关则严格按 `max_offenders` 固定取前 K 个。
 - 动作（按 cgroup v2 实际可用接口，写入前确保控制器沿祖先链启用并记录 subtree 原值）：
   - `cpu.max`：可用总核数 `allowed = max(cores - reserve_cpus=1, 0.5×cores)`，平均分给 K 个 offender（2 核 + 1 个 offender ⇒ 1 核 `100000 100000`；2 个 offender ⇒ 各 0.5 核）——为 SSH/系统保留 CPU；
   - `memory.high`：**动态计算**，不是简单按 MemTotal 比例：`reserve = max(mem_available_min_bytes, ratio×MemTotal)`，`cap_total = clamp(Σoffender.memory.current + MemAvailable − reserve, floor_total, offender_memory_ratio×MemTotal)`，再按各 offender 当前内存占比分配，单个不低于 `offender_memory_min_bytes=64 MiB`；这样在已被系统服务占用大部分内存的小主机上不会给出过宽的 cap（实测 700 MiB 主机原固定 35% ⇒ 245 MiB 仍不够，改为动态后编译会话被压到 64 MiB，MemAvailable 稳定在 80–120 MiB）；

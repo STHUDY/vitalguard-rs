@@ -497,7 +497,10 @@ mod tests {
     }
 
     fn step_for_engage() -> SurvivalStep {
-        let cfg = SurvivalConfig::default();
+        let cfg = SurvivalConfig {
+            dynamic_max_offenders: false,
+            ..SurvivalConfig::default()
+        };
         let mut policy = SurvivalPolicy::new();
         let snap = Snapshot {
             collected_at_unix_ms: 0,

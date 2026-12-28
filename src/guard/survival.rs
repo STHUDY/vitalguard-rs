@@ -146,6 +146,11 @@ const MAX_FLAP_BACKOFF: u32 = 2;
 const FLAP_WINDOW_MIN_SECS: u64 = 60;
 /// Minimum time an offender set is kept before membership may churn again.
 const OFFENDER_MIN_HOLD: Duration = Duration::from_secs(5);
+/// Dynamic offender cohort: start with this many offenders, then add one more
+/// non-protected heavy candidate at this interval while pressure persists.
+const OFFENDER_RAMP_INITIAL: usize = 1;
+const OFFENDER_RAMP_INTERVAL: Duration = Duration::from_secs(5);
+const DYNAMIC_OFFENDER_CAP_MAX: usize = 8;
 /// Aggregate budget controller: keep a small headroom above the *current*
 /// aggregate usage so app.slice memory.high caps future growth without forcing
 /// synchronous reclaim (which froze every desktop window when the budget was
@@ -303,13 +308,19 @@ impl SurvivalPolicy {
                 } else {
                     self.high_count = self.high_count.saturating_add(1);
                     if self.high_count >= cfg.trigger_samples {
-                        let offenders = select_offenders(
+                        let initial_limit = if cfg.dynamic_max_offenders {
+                            OFFENDER_RAMP_INITIAL
+                        } else {
+                            cfg.max_offenders.max(1)
+                        };
+                        let offenders = select_offenders_limited(
                             snapshot,
                             cfg,
                             cores,
                             memory_pressure,
                             extra_protected,
                             preferred_offenders,
+                            initial_limit,
                         );
                         if offenders.is_empty() {
                             // Pressure exists but nothing safe to cap (e.g. baseline
@@ -377,29 +388,46 @@ impl SurvivalPolicy {
                         memory_pressure,
                         extra_protected,
                     );
-                    let new_offenders = select_offenders(
-                        snapshot,
-                        cfg,
-                        cores,
-                        memory_pressure,
-                        extra_protected,
-                        preferred_offenders,
-                    );
-                    let changed =
-                        sorted_cgroup_names(&self.offenders) != sorted_cgroup_names(&new_offenders);
-                    let old_present = self
-                        .offenders
-                        .iter()
-                        .all(|o| snapshot.cgroups.iter().any(|cg| cg.path == o.cgroup));
-                    let hold_elapsed = self
-                        .last_offender_change
-                        .map(|t| now.saturating_duration_since(t) >= OFFENDER_MIN_HOLD)
-                        .unwrap_or(true);
-                    if changed && (self.offenders.is_empty() || hold_elapsed || !old_present) {
-                        self.offenders = new_offenders;
-                        self.last_offender_change = Some(now);
-                    } else if !changed {
-                        self.offenders = new_offenders;
+                    if cfg.dynamic_max_offenders {
+                        // Gradual ramp: keep existing non-protected members and
+                        // add one more heavy candidate every ramp interval while
+                        // pressure persists, up to the dynamic cap. Members are
+                        // not swapped out while their cgroup still exists.
+                        self.offenders = self.ramp_offenders(
+                            snapshot,
+                            cfg,
+                            cores,
+                            memory_pressure,
+                            extra_protected,
+                            preferred_offenders,
+                            now,
+                        );
+                    } else {
+                        let new_offenders = select_offenders_limited(
+                            snapshot,
+                            cfg,
+                            cores,
+                            memory_pressure,
+                            extra_protected,
+                            preferred_offenders,
+                            cfg.max_offenders.max(1),
+                        );
+                        let changed = sorted_cgroup_names(&self.offenders)
+                            != sorted_cgroup_names(&new_offenders);
+                        let old_present = self
+                            .offenders
+                            .iter()
+                            .all(|o| snapshot.cgroups.iter().any(|cg| cg.path == o.cgroup));
+                        let hold_elapsed = self
+                            .last_offender_change
+                            .map(|t| now.saturating_duration_since(t) >= OFFENDER_MIN_HOLD)
+                            .unwrap_or(true);
+                        if changed && (self.offenders.is_empty() || hold_elapsed || !old_present) {
+                            self.offenders = new_offenders;
+                            self.last_offender_change = Some(now);
+                        } else if !changed {
+                            self.offenders = new_offenders;
+                        }
                     }
                     if cfg.enable_aggregate_budget {
                         self.ensure_budgets(snapshot, cfg, memory_pressure, now);
@@ -467,6 +495,79 @@ impl SurvivalPolicy {
                 Self::step_result(self, false, false, Vec::new())
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ramp_offenders(
+        &mut self,
+        snapshot: &Snapshot,
+        cfg: &SurvivalConfig,
+        cores: usize,
+        memory_pressure: bool,
+        extra_protected: &[CgroupPath],
+        preferred_offenders: &[CgroupPath],
+        now: Instant,
+    ) -> Vec<OffenderSpec> {
+        let protected = protected_prefixes(cfg, extra_protected);
+        let excluded: Vec<CgroupPath> = cfg
+            .exclude_cgroups
+            .iter()
+            .map(|p| CgroupPath::new(p.as_str()))
+            .collect();
+        let still_allowed = |path: &CgroupPath| -> bool {
+            path.as_str() != "/"
+                && !protected
+                    .iter()
+                    .any(|prefix| path.is_same_or_descendant_of(prefix))
+                && !excluded
+                    .iter()
+                    .any(|prefix| path.is_same_or_descendant_of(prefix))
+                && snapshot.cgroups.iter().any(|cg| cg.path == *path)
+        };
+        let mut names: Vec<CgroupPath> = Vec::new();
+        for offender in &self.offenders {
+            if still_allowed(&offender.cgroup) && !names.contains(&offender.cgroup) {
+                names.push(offender.cgroup.clone());
+            }
+        }
+        let removed = names.len() != self.offenders.len();
+        let cap = effective_offender_cap(cores, cfg);
+        let due = self
+            .last_offender_change
+            .map(|t| now.saturating_duration_since(t) >= OFFENDER_RAMP_INTERVAL)
+            .unwrap_or(true);
+        let mut added = 0usize;
+        if names.len() < cap && (names.is_empty() || removed || due) {
+            let ranked = rank_offender_candidates(
+                snapshot,
+                cfg,
+                memory_pressure,
+                extra_protected,
+                preferred_offenders,
+            );
+            let add_target = if names.is_empty() {
+                OFFENDER_RAMP_INITIAL.max(1)
+            } else {
+                1
+            };
+            for cand in ranked {
+                if names.len() >= cap || added >= add_target {
+                    break;
+                }
+                if !names.contains(&cand.cg.path) {
+                    names.push(cand.cg.path.clone());
+                    added += 1;
+                }
+            }
+        }
+        if removed || added > 0 {
+            self.last_offender_change = Some(now);
+        }
+        let members: Vec<&crate::core::model::CgroupSample> = names
+            .iter()
+            .filter_map(|path| snapshot.cgroups.iter().find(|cg| cg.path == *path))
+            .collect();
+        build_offender_specs(snapshot, cfg, cores, &members)
     }
 
     fn ensure_budgets(
@@ -992,26 +1093,41 @@ fn cgroup_process_info(
     (names, total)
 }
 
-/// 选择非保护的重负载 cgroup（offender）并计算其 CPU/内存/IO 硬上限。
-///
-/// 候选条件（满足任一）：CPU% 超阈值、读写合计超阈值、或内存触发时内存占用超阈值；
-/// 按综合得分取前 `max_offenders` 个。CPU 配额保留 `reserve_cpus` 给系统/SSH；
-/// 内存上限根据当前 MemAvailable 与 offender 现有占用动态计算，避免小内存主机上过宽。
-fn select_offenders(
-    snapshot: &Snapshot,
+/// A ranked non-protected heavy cgroup candidate.
+struct OffenderCandidate<'a> {
+    cg: &'a crate::core::model::CgroupSample,
+    score: f64,
+    memory: u64,
+    preferred: bool,
+}
+
+fn effective_offender_cap(cores: usize, cfg: &SurvivalConfig) -> usize {
+    if cfg.dynamic_max_offenders {
+        let auto = (cores / 2).clamp(2, DYNAMIC_OFFENDER_CAP_MAX);
+        cfg.max_offenders.max(auto).max(1)
+    } else {
+        cfg.max_offenders.max(1)
+    }
+}
+
+/// Rank eligible non-protected heavy cgroups. Candidate condition (any):
+/// CPU% above threshold, read+write above threshold, or (under memory
+/// pressure) memory.current above threshold. Ordering: "优先限制" (bulk)
+/// cgroups first, then memory footprint (memory pressure) or composite score
+/// (CPU/IO pressure), then the other key and cgroup path as deterministic tie-break.
+fn rank_offender_candidates<'a>(
+    snapshot: &'a Snapshot,
     cfg: &SurvivalConfig,
-    cores: usize,
     memory_triggered: bool,
     extra_protected: &[CgroupPath],
     preferred_offenders: &[CgroupPath],
-) -> Vec<OffenderSpec> {
+) -> Vec<OffenderCandidate<'a>> {
     let protected = protected_prefixes(cfg, extra_protected);
     let excluded: Vec<CgroupPath> = cfg
         .exclude_cgroups
         .iter()
         .map(|p| CgroupPath::new(p.as_str()))
         .collect();
-
     let total_mem = snapshot
         .memory
         .map(|m| m.total_kb.saturating_mul(1024))
@@ -1020,7 +1136,7 @@ fn select_offenders(
         .offender_min_memory_bytes
         .max((total_mem as f64 * cfg.memory_trigger_ratio) as u64);
 
-    let mut candidates: Vec<(f64, u64, bool, &crate::core::model::CgroupSample)> = Vec::new();
+    let mut candidates: Vec<OffenderCandidate<'a>> = Vec::new();
     for cg in &snapshot.cgroups {
         let path = &cg.path;
         if path.as_str() == "/" {
@@ -1048,91 +1164,58 @@ fn select_offenders(
         let preferred = preferred_offenders
             .iter()
             .any(|prefix| path.is_same_or_descendant_of(prefix));
-        candidates.push((score, cg.memory_current.unwrap_or(0), preferred, cg));
+        candidates.push(OffenderCandidate {
+            cg,
+            score,
+            memory: cg.memory_current.unwrap_or(0),
+            preferred,
+        });
     }
-
     candidates.sort_by(|a, b| {
-        // Under memory pressure rank by actual memory footprint first so
-        // memory-heavy but low-CPU/IO cgroups (e.g. browser/Steam services)
-        // are not crowded out by the Top-K cutoff. CPU pressure keeps the
-        // combined CPU/IO/memory score as primary key.
-        // Cgroups explicitly marked as "优先限制" (bulk) are capped first
-        // whenever they qualify as a candidate.
-        b.2.cmp(&a.2)
+        b.preferred
+            .cmp(&a.preferred)
             .then_with(|| {
                 if memory_triggered {
-                    b.1.cmp(&a.1)
+                    b.memory.cmp(&a.memory)
                 } else {
-                    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+                    b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal)
                 }
             })
             .then_with(|| {
                 if memory_triggered {
-                    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+                    b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal)
                 } else {
-                    b.1.cmp(&a.1)
+                    b.memory.cmp(&a.memory)
                 }
             })
-            .then_with(|| a.3.path.cmp(&b.3.path))
+            .then_with(|| a.cg.path.cmp(&b.cg.path))
     });
-    // Select the offender cohort. In fixed mode truncate at max_offenders.
-    // In dynamic mode allow up to max(max_offenders, clamp(cores/2, 2, 8))
-    // and keep the heaviest candidates until they cover 80% of the candidate
-    // load, so one or two dominant apps do not drag in lightly loaded ones,
-    // while several competing heavy apps are capped together instead of
-    // rotating through a fixed Top-3 boundary.
-    const DYNAMIC_COVERAGE: f64 = 0.80;
-    const DYNAMIC_CAP_MAX: usize = 8;
-    let cap = if cfg.dynamic_max_offenders {
-        let auto = (cores / 2).clamp(2, DYNAMIC_CAP_MAX);
-        cfg.max_offenders.max(auto).max(1)
-    } else {
-        cfg.max_offenders.max(1)
-    };
-    if cfg.dynamic_max_offenders && candidates.len() > 1 {
-        let contribution = |c: &(f64, u64, bool, &crate::core::model::CgroupSample)| -> f64 {
-            if memory_triggered {
-                c.1 as f64
-            } else {
-                c.0.max(0.0)
-            }
-        };
-        let total: f64 = candidates.iter().map(contribution).sum();
-        if total > 0.0 {
-            let threshold = total * DYNAMIC_COVERAGE;
-            let mut accumulated = 0.0;
-            let mut keep = 0usize;
-            for candidate in &candidates {
-                if keep >= cap {
-                    break;
-                }
-                keep += 1;
-                accumulated += contribution(candidate);
-                if accumulated >= threshold {
-                    break;
-                }
-            }
-            candidates.truncate(keep.max(1).min(cap));
-        } else {
-            candidates.truncate(cap);
-        }
-    } else {
-        candidates.truncate(cap);
-    }
-    let count = candidates.len();
+    candidates
+}
+
+/// Compute CPU/内存/IO caps for the chosen offender members. CPU quota keeps
+/// `reserve_cpus` for the system and is shared equally among members; memory
+/// caps are water-filled from current memory within available headroom and
+/// `offender_memory_ratio`.
+fn build_offender_specs(
+    snapshot: &Snapshot,
+    cfg: &SurvivalConfig,
+    cores: usize,
+    members: &[&crate::core::model::CgroupSample],
+) -> Vec<OffenderSpec> {
+    let count = members.len();
     if count == 0 {
         return Vec::new();
     }
-
+    let total_mem = snapshot
+        .memory
+        .map(|m| m.total_kb.saturating_mul(1024))
+        .unwrap_or(0);
     let cores_f = cores.max(1) as f64;
     let allowed_total = (cores_f - cfg.reserve_cpus).max(cores_f * 0.5).min(cores_f);
     let per_core = (allowed_total / count as f64).clamp(0.1, cores_f);
     let quota = ((per_core * 100_000.0).round() as u64).clamp(10_000, (cores_f * 100_000.0) as u64);
 
-    // Dynamic memory budget: non-offender services already occupy most of RAM
-    // on small hosts, so a fixed fraction of MemTotal can be far too generous.
-    // Allow offenders (in aggregate) to grow only into the free headroom above
-    // the safety reserve, capped by offender_memory_ratio of MemTotal.
     let reserve = cfg
         .mem_available_min_bytes
         .max((total_mem as f64 * cfg.mem_available_min_ratio) as u64);
@@ -1140,9 +1223,9 @@ fn select_offenders(
         .memory
         .map(|m| m.available_kb.saturating_mul(1024))
         .unwrap_or(0);
-    let current_mems: Vec<u64> = candidates
+    let current_mems: Vec<u64> = members
         .iter()
-        .map(|(_, _, _, cg)| cg.memory_current.unwrap_or(0))
+        .map(|cg| cg.memory_current.unwrap_or(0))
         .collect();
     let sum_current: u64 = current_mems.iter().copied().fold(0u64, u64::saturating_add);
     let floor_total = cfg.offender_memory_min_bytes.saturating_mul(count as u64);
@@ -1176,10 +1259,10 @@ fn select_offenders(
         None
     };
 
-    candidates
-        .into_iter()
+    members
+        .iter()
         .zip(per_offender_caps)
-        .map(|((_, _, _, cg), memory_high)| {
+        .map(|(&cg, memory_high)| {
             let memory_max = if cfg.enable_memory_max {
                 Some((memory_high as f64 * cfg.memory_max_ratio) as u64)
             } else {
@@ -1199,6 +1282,31 @@ fn select_offenders(
             }
         })
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_offenders_limited(
+    snapshot: &Snapshot,
+    cfg: &SurvivalConfig,
+    cores: usize,
+    memory_triggered: bool,
+    extra_protected: &[CgroupPath],
+    preferred_offenders: &[CgroupPath],
+    limit: usize,
+) -> Vec<OffenderSpec> {
+    let ranked = rank_offender_candidates(
+        snapshot,
+        cfg,
+        memory_triggered,
+        extra_protected,
+        preferred_offenders,
+    );
+    let members: Vec<&crate::core::model::CgroupSample> = ranked
+        .into_iter()
+        .take(limit.max(1))
+        .map(|c| c.cg)
+        .collect();
+    build_offender_specs(snapshot, cfg, cores, &members)
 }
 
 // ---------------------------------------------------------------------------
@@ -3008,9 +3116,10 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_max_offenders_scales_with_cores_and_coverage() {
-        // CPU pressure with 12 equal heavy candidates on 16 cores: auto cap is
-        // clamp(16/2, 2, 8) = 8, and 80% coverage would need 10, so cap wins.
+    fn dynamic_offenders_ramp_up_gradually_and_keep_existing_members() {
+        // CPU pressure with 12 equal heavy candidates on 16 cores: dynamic cap
+        // is max(3, clamp(16/2, 2, 8)) = 8. Start with 1 offender and add one
+        // more every 5s while pressure persists; never swap existing members.
         let mut cfg = loaded_survival_cfg();
         cfg.max_offenders = 3;
         cfg.dynamic_max_offenders = true;
@@ -3029,11 +3138,54 @@ mod tests {
         let mut snap = snapshot(mem(31_000, 10_000), cgroups, 0.0);
         snap.cpu_pressure = Some(psi(80.0));
         policy.step(&snap, &cfg, t0, 16);
-        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
+        let t_engage = t0 + Duration::from_secs(1);
+        let step = policy.step(&snap, &cfg, t_engage, 16);
         assert!(step.newly_engaged);
-        assert_eq!(step.offenders.len(), 8);
+        assert_eq!(step.offenders.len(), 1, "ramp starts with one offender");
+        let first = step.offenders[0].cgroup.clone();
 
-        // Fixed mode still respects max_offenders exactly.
+        // Before the ramp interval elapses the cohort does not grow.
+        let mut t = t_engage + Duration::from_secs(2);
+        let step = policy.step(&snap, &cfg, t, 16);
+        assert_eq!(step.offenders.len(), 1);
+
+        let mut previous_set: BTreeSet<String> = step
+            .offenders
+            .iter()
+            .map(|o| o.cgroup.as_str().to_string())
+            .collect();
+        for expected in 2..=8usize {
+            t += Duration::from_secs(5);
+            let step = policy.step(&snap, &cfg, t, 16);
+            assert_eq!(
+                step.offenders.len(),
+                expected,
+                "one offender should be added per ramp interval"
+            );
+            let set: BTreeSet<String> = step
+                .offenders
+                .iter()
+                .map(|o| o.cgroup.as_str().to_string())
+                .collect();
+            assert!(
+                previous_set.is_subset(&set),
+                "existing offenders must stay in the cohort"
+            );
+            assert!(step.offenders.iter().any(|o| o.cgroup == first));
+            previous_set = set;
+        }
+        // At the dynamic cap the cohort stays stable even under pressure.
+        t += Duration::from_secs(10);
+        let step = policy.step(&snap, &cfg, t, 16);
+        assert_eq!(step.offenders.len(), 8);
+        let capped_set: BTreeSet<String> = step
+            .offenders
+            .iter()
+            .map(|o| o.cgroup.as_str().to_string())
+            .collect();
+        assert_eq!(capped_set, previous_set);
+
+        // Fixed mode still selects max_offenders immediately.
         cfg.dynamic_max_offenders = false;
         cfg.max_offenders = 2;
         let mut policy = SurvivalPolicy::new();
@@ -3041,12 +3193,12 @@ mod tests {
         let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
         assert_eq!(step.offenders.len(), 2);
 
-        // Memory pressure where one app dominates 85% of candidate memory:
-        // dynamic coverage keeps only that app even though cap would allow more.
+        // Memory pressure where one app dominates: ramp starts from that app
+        // and adds the second non-protected app after 5s instead of dropping it.
         cfg.dynamic_max_offenders = true;
         cfg.max_offenders = 3;
         let mut policy = SurvivalPolicy::new();
-        let snap = snapshot(
+        let mem_snap = snapshot(
             mem(31_000, 2_000),
             vec![
                 cg("/user.slice/u/big.scope", 30.0, 10 << 20, 9_000 << 20),
@@ -3054,10 +3206,23 @@ mod tests {
             ],
             0.0,
         );
-        policy.step(&snap, &cfg, t0, 16);
-        let step = policy.step(&snap, &cfg, t0 + Duration::from_secs(1), 16);
+        policy.step(&mem_snap, &cfg, t0, 16);
+        let t_eng = t0 + Duration::from_secs(1);
+        let step = policy.step(&mem_snap, &cfg, t_eng, 16);
         assert_eq!(step.offenders.len(), 1);
         assert_eq!(step.offenders[0].cgroup.as_str(), "/user.slice/u/big.scope");
+        let step = policy.step(&mem_snap, &cfg, t_eng + Duration::from_secs(5), 16);
+        assert_eq!(step.offenders.len(), 2);
+        assert!(
+            step.offenders
+                .iter()
+                .any(|o| o.cgroup.as_str() == "/user.slice/u/big.scope")
+        );
+        assert!(
+            step.offenders
+                .iter()
+                .any(|o| o.cgroup.as_str() == "/user.slice/u/small.scope")
+        );
     }
 
     #[test]

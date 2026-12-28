@@ -44,8 +44,9 @@ sample_ms = 1000
 # aggregate_swap_cap_ratio = 0.15   # 聚合 swap.max 上限 = max(256MiB, MemTotal × 0.15)，不超过换页总空间
 # 仅内存触发时单个 offender 的最小内存占比（默认 5% MemTotal）
 # memory_trigger_ratio = 0.05
-# 动态最大限制对象数：有效上限 = max(max_offenders, clamp(cores/2, 2, 8))，
-# 并按候选负载覆盖率（80%）自动决定实际数量；false 时固定为 max_offenders
+# 动态最大限制对象数：有效上限 = max(max_offenders, clamp(cores/2, 2, 8))；
+# 保活开始先限制 1 个最重的非保护进程，压力持续时每 5 秒再增加 1 个，直到上限；
+# 已选成员不会因排名波动被替换。false 时固定为 max_offenders
 # dynamic_max_offenders = true
 # 保活模式的关键 cgroup（只调高 cpu.weight / memory.low，不被当作普通 offender）
 protected_cgroups = [

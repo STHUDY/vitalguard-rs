@@ -36,7 +36,7 @@ cargo run -- daemon --foreground --dry-run
 ./scripts/package.sh deb           # Debian / Ubuntu: .deb（dpkg-deb，或内置 ar+tar 回退）
 ./scripts/package.sh rpm           # Fedora / RHEL / OpenSUSE: .rpm（需要 rpmbuild）
 ./scripts/package.sh binary        # 独立二进制 + tar.gz（含 config/locales/systemd unit）
-./scripts/package.sh all --version 0.1.5 --release 1 --no-build --output dist
+./scripts/package.sh all --version 0.2.0 --release 1 --no-build --output dist
 ```
 
 - 版本默认取 `Cargo.toml` 的 `[package].version`，release 默认 `1`；可用 `--version` / `--release` 覆盖。

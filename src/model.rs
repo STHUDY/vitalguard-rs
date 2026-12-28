@@ -189,6 +189,16 @@ pub struct AppliedLimitStatus {
     pub original: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FileProcessRules {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub critical_processes: Vec<String>,
+    #[serde(default)]
+    pub throttle_processes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProcessInfoStatus {
     pub pid: u32,

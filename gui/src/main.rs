@@ -19,7 +19,7 @@ use iced::{
 
 use model::{
     AppliedLimitStatus, HistoryRecord, HistorySample, OffenderStatus, ProcessInfoStatus,
-    ProtectedLimitStatus, RuntimeStatus,
+    ProtectedLimitStatus, RuntimeStatus, SurvivalSettingsStatus,
 };
 use settings::NotifySettings;
 
@@ -62,6 +62,237 @@ impl Tab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ParamField {
+    SampleMs,
+    MemRatioPct,
+    MemMinMiB,
+    CpuPsiPct,
+    TriggerSamples,
+    ReleaseSamples,
+    CooldownSecs,
+    RearmSecs,
+    ReleaseMarginPct,
+    ReleasePressurePct,
+    MaxOffenders,
+    ReserveCpus,
+    IoReadMiB,
+    IoWriteMiB,
+    IoReadIops,
+    IoWriteIops,
+}
+
+impl ParamField {
+    const ALL: [Self; 16] = [
+        Self::SampleMs,
+        Self::MemRatioPct,
+        Self::MemMinMiB,
+        Self::CpuPsiPct,
+        Self::TriggerSamples,
+        Self::ReleaseSamples,
+        Self::CooldownSecs,
+        Self::RearmSecs,
+        Self::ReleaseMarginPct,
+        Self::ReleasePressurePct,
+        Self::MaxOffenders,
+        Self::ReserveCpus,
+        Self::IoReadMiB,
+        Self::IoWriteMiB,
+        Self::IoReadIops,
+        Self::IoWriteIops,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SampleMs => "采样周期",
+            Self::MemRatioPct => "内存触发比例",
+            Self::MemMinMiB => "最小可用内存",
+            Self::CpuPsiPct => "CPU PSI 阈值",
+            Self::TriggerSamples => "连续触发次数",
+            Self::ReleaseSamples => "连续释放确认",
+            Self::CooldownSecs => "最短保活时间",
+            Self::RearmSecs => "重新触发冷却",
+            Self::ReleaseMarginPct => "释放内存迟滞",
+            Self::ReleasePressurePct => "PSI 释放阈值",
+            Self::MaxOffenders => "最大限制对象数",
+            Self::ReserveCpus => "保留 CPU 核数",
+            Self::IoReadMiB => "限制读速率",
+            Self::IoWriteMiB => "限制写速率",
+            Self::IoReadIops => "限制读 IOPS",
+            Self::IoWriteIops => "限制写 IOPS",
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::SampleMs => "ms",
+            Self::MemRatioPct
+            | Self::CpuPsiPct
+            | Self::ReleaseMarginPct
+            | Self::ReleasePressurePct => "%",
+            Self::MemMinMiB => "MiB",
+            Self::IoReadMiB | Self::IoWriteMiB => "MiB/s",
+            Self::CooldownSecs | Self::RearmSecs => "秒",
+            Self::ReserveCpus => "核",
+            _ => "数值",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::SampleMs => "Active 期全量复核周期（200–5000 ms）",
+            Self::MemRatioPct => "MemAvailable 低于 此比例×总内存 时触发",
+            Self::MemMinMiB => "内存触发阈值的绝对下限",
+            Self::CpuPsiPct => "CPU PSI some avg10 高于此值触发",
+            Self::TriggerSamples => "连续满足多少次后才进入保活",
+            Self::ReleaseSamples => "连续 calm 多少次后开始分级释放",
+            Self::CooldownSecs => "进入保活后的最短持续时间",
+            Self::RearmSecs => "释放后至少等待多久才可再次进入",
+            Self::ReleaseMarginPct => "释放需高于触发阈值 1.5%×总内存（迟滞）",
+            Self::ReleasePressurePct => "PSI 需降到触发阈值的此比例以下才算 calm",
+            Self::MaxOffenders => "每次最多限制的重负载 cgroup 数",
+            Self::ReserveCpus => "为系统/SSH 保留的 CPU 核数",
+            Self::IoReadMiB => "offender 读带宽上限（MiB/s）",
+            Self::IoWriteMiB => "offender 写带宽上限（MiB/s）",
+            Self::IoReadIops => "offender 读 IOPS 上限",
+            Self::IoWriteIops => "offender 写 IOPS 上限",
+        }
+    }
+
+    fn format_value(self, s: &SurvivalSettingsStatus) -> String {
+        match self {
+            Self::SampleMs => s.sample_ms.to_string(),
+            Self::MemRatioPct => fmt_num(s.mem_available_min_ratio * 100.0),
+            Self::MemMinMiB => (s.mem_available_min_bytes / (1024 * 1024)).to_string(),
+            Self::CpuPsiPct => fmt_num(s.cpu_pressure_high),
+            Self::TriggerSamples => s.trigger_samples.to_string(),
+            Self::ReleaseSamples => s.release_samples.to_string(),
+            Self::CooldownSecs => s.cooldown_secs.to_string(),
+            Self::RearmSecs => s.rearm_secs.to_string(),
+            Self::ReleaseMarginPct => fmt_num(s.release_mem_margin_ratio * 100.0),
+            Self::ReleasePressurePct => fmt_num(s.release_pressure_ratio * 100.0),
+            Self::MaxOffenders => s.max_offenders.to_string(),
+            Self::ReserveCpus => fmt_num(s.reserve_cpus),
+            Self::IoReadMiB => fmt_num(s.offender_io_read_bps as f64 / (1024.0 * 1024.0)),
+            Self::IoWriteMiB => fmt_num(s.offender_io_write_bps as f64 / (1024.0 * 1024.0)),
+            Self::IoReadIops => s.offender_io_read_iops.to_string(),
+            Self::IoWriteIops => s.offender_io_write_iops.to_string(),
+        }
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    if (v.fract()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else {
+        let s = format!("{v:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectionLevel {
+    Light,
+    Balanced,
+    Strict,
+    Custom,
+}
+
+impl ProtectionLevel {
+    const PRESETS: [Self; 3] = [Self::Light, Self::Balanced, Self::Strict];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Light => "轻度保护",
+            Self::Balanced => "均衡保护",
+            Self::Strict => "严格保护",
+            Self::Custom => "自定义",
+        }
+    }
+
+    fn desc(self) -> &'static str {
+        match self {
+            Self::Light => "更晚触发、更宽松的限制；适合高性能桌面或对性能最敏感的场景。",
+            Self::Balanced => "默认推荐值：在响应速度、平滑退出与系统开销之间平衡。",
+            Self::Strict => "更早触发、更紧的限制与更长的平滑退出；适合小内存或高压力主机。",
+            Self::Custom => "当前参数由你手动调整，保存后由守护进程校验并生效。",
+        }
+    }
+
+    fn values(self) -> SurvivalSettingsStatus {
+        let mut s = SurvivalSettingsStatus::default();
+        match self {
+            Self::Light => {
+                s.mem_available_min_ratio = 0.07;
+                s.mem_available_min_bytes = 64 * 1024 * 1024;
+                s.cpu_pressure_high = 55.0;
+                s.trigger_samples = 3;
+                s.release_samples = 6;
+                s.cooldown_secs = 4;
+                s.rearm_secs = 8;
+                s.release_mem_margin_ratio = 0.010;
+                s.release_pressure_ratio = 0.70;
+                s.max_offenders = 2;
+                s.reserve_cpus = 1.0;
+                s.offender_io_read_bps = 30 * 1024 * 1024;
+                s.offender_io_write_bps = 10 * 1024 * 1024;
+                s.offender_io_read_iops = 1000;
+                s.offender_io_write_iops = 500;
+            }
+            Self::Balanced => {}
+            Self::Strict => {
+                s.mem_available_min_ratio = 0.15;
+                s.mem_available_min_bytes = 256 * 1024 * 1024;
+                s.cpu_pressure_high = 30.0;
+                s.trigger_samples = 1;
+                s.release_samples = 12;
+                s.cooldown_secs = 8;
+                s.rearm_secs = 15;
+                s.release_mem_margin_ratio = 0.020;
+                s.release_pressure_ratio = 0.70;
+                s.max_offenders = 5;
+                s.reserve_cpus = 1.5;
+                s.offender_io_read_bps = 25 * 1024 * 1024;
+                s.offender_io_write_bps = 10 * 1024 * 1024;
+                s.offender_io_read_iops = 1000;
+                s.offender_io_write_iops = 500;
+            }
+            Self::Custom => {}
+        }
+        s
+    }
+}
+
+fn editable_settings_equal(a: &SurvivalSettingsStatus, b: &SurvivalSettingsStatus) -> bool {
+    a.sample_ms == b.sample_ms
+        && (a.mem_available_min_ratio - b.mem_available_min_ratio).abs() < 1e-9
+        && a.mem_available_min_bytes == b.mem_available_min_bytes
+        && (a.cpu_pressure_high - b.cpu_pressure_high).abs() < 1e-9
+        && a.trigger_samples == b.trigger_samples
+        && a.release_samples == b.release_samples
+        && a.cooldown_secs == b.cooldown_secs
+        && a.rearm_secs == b.rearm_secs
+        && (a.release_mem_margin_ratio - b.release_mem_margin_ratio).abs() < 1e-9
+        && (a.release_pressure_ratio - b.release_pressure_ratio).abs() < 1e-9
+        && a.max_offenders == b.max_offenders
+        && (a.reserve_cpus - b.reserve_cpus).abs() < 1e-9
+        && a.apply_io_limits == b.apply_io_limits
+        && a.offender_io_read_bps == b.offender_io_read_bps
+        && a.offender_io_write_bps == b.offender_io_write_bps
+        && a.offender_io_read_iops == b.offender_io_read_iops
+        && a.offender_io_write_iops == b.offender_io_write_iops
+        && a.enable_memory_max == b.enable_memory_max
+}
+
+fn detect_level(s: &SurvivalSettingsStatus) -> ProtectionLevel {
+    for level in ProtectionLevel::PRESETS {
+        if editable_settings_equal(s, &level.values()) {
+            return level;
+        }
+    }
+    ProtectionLevel::Custom
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Message {
@@ -80,6 +311,11 @@ enum Message {
     ResetSelection,
     SaveProcesses,
     Saved(Result<String, String>),
+    SelectProtectionLevel(ProtectionLevel),
+    ParamChanged(ParamField, String),
+    ToggleApplyIoLimits(bool),
+    ToggleMemoryMax(bool),
+    ResetParams,
     RangeSelected(usize),
     NotifyEnabled(bool),
     NotifyDesktop(bool),
@@ -120,6 +356,11 @@ struct App {
     synced_managed: Vec<String>,
     saving: bool,
     feedback: Option<Feedback>,
+    params: BTreeMap<ParamField, String>,
+    apply_io_limits: bool,
+    enable_memory_max: bool,
+    protection_level: ProtectionLevel,
+    params_dirty: bool,
     range_idx: usize,
     status_inflight: bool,
     history_inflight: bool,
@@ -140,6 +381,11 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let now = Instant::now();
         let loaded_settings = settings::load();
+        let defaults = SurvivalSettingsStatus::default();
+        let params = ParamField::ALL
+            .iter()
+            .map(|field| (*field, field.format_value(&defaults)))
+            .collect();
         let state = Self {
             tab: Tab::Overview,
             status: None,
@@ -158,6 +404,11 @@ impl App {
             synced_managed: Vec::new(),
             saving: false,
             feedback: None,
+            params,
+            apply_io_limits: defaults.apply_io_limits,
+            enable_memory_max: defaults.enable_memory_max,
+            protection_level: ProtectionLevel::Balanced,
+            params_dirty: false,
             range_idx: 1,
             status_inflight: true,
             history_inflight: true,
@@ -196,6 +447,119 @@ impl App {
         }
     }
 
+    fn apply_survival_to_form(&mut self, settings: &SurvivalSettingsStatus) {
+        self.params = ParamField::ALL
+            .iter()
+            .map(|field| (*field, field.format_value(settings)))
+            .collect();
+        self.apply_io_limits = settings.apply_io_limits;
+        self.enable_memory_max = settings.enable_memory_max;
+        self.protection_level = detect_level(settings);
+    }
+
+    fn sync_survival_form(&mut self, status: &RuntimeStatus) {
+        if !self.params_dirty && !self.saving {
+            self.apply_survival_to_form(&status.survival_settings);
+        }
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.dirty || self.params_dirty
+    }
+
+    fn build_survival_settings(&self) -> Result<SurvivalSettingsStatus, String> {
+        let raw = |field: ParamField| self.params.get(&field).map(|s| s.trim()).unwrap_or("");
+        let parse_u64 = |field: ParamField| -> Result<u64, String> {
+            raw(field)
+                .parse::<u64>()
+                .map_err(|_| format!("{} 必须是非负整数", field.label()))
+        };
+        let parse_f64 = |field: ParamField| -> Result<f64, String> {
+            let value = raw(field)
+                .parse::<f64>()
+                .map_err(|_| format!("{} 必须是数字", field.label()))?;
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{} 必须是非负有限数字", field.label()));
+            }
+            Ok(value)
+        };
+        let mem_ratio_pct = parse_f64(ParamField::MemRatioPct)?;
+        if mem_ratio_pct > 100.0 {
+            return Err("内存触发比例必须在 0–100% 之间".to_string());
+        }
+        let cpu_psi = parse_f64(ParamField::CpuPsiPct)?;
+        if cpu_psi > 100.0 {
+            return Err("CPU PSI 阈值必须在 0–100% 之间".to_string());
+        }
+        let release_margin_pct = parse_f64(ParamField::ReleaseMarginPct)?;
+        if release_margin_pct > 25.0 {
+            return Err("释放内存迟滞必须在 0–25% 之间".to_string());
+        }
+        let release_pressure_pct = parse_f64(ParamField::ReleasePressurePct)?;
+        if release_pressure_pct > 100.0 {
+            return Err("PSI 释放阈值必须在 0–100% 之间".to_string());
+        }
+        let sample_ms = parse_u64(ParamField::SampleMs)?;
+        if !(200..=5000).contains(&sample_ms) {
+            return Err("采样周期必须在 200–5000 ms 之间".to_string());
+        }
+        let trigger_samples = parse_u64(ParamField::TriggerSamples)?;
+        if !(1..=1000).contains(&trigger_samples) {
+            return Err("连续触发次数必须在 1–1000 之间".to_string());
+        }
+        let release_samples = parse_u64(ParamField::ReleaseSamples)?;
+        if !(1..=10000).contains(&release_samples) {
+            return Err("连续释放确认必须在 1–10000 之间".to_string());
+        }
+        let cooldown_secs = parse_u64(ParamField::CooldownSecs)?;
+        let rearm_secs = parse_u64(ParamField::RearmSecs)?;
+        if cooldown_secs > 86400 || rearm_secs > 86400 {
+            return Err("冷却/最短保活时间不能超过 86400 秒".to_string());
+        }
+        let max_offenders = parse_u64(ParamField::MaxOffenders)?;
+        if !(1..=64).contains(&max_offenders) {
+            return Err("最大限制对象数必须在 1–64 之间".to_string());
+        }
+        let reserve_cpus = parse_f64(ParamField::ReserveCpus)?;
+        if reserve_cpus > 1024.0 {
+            return Err("保留 CPU 核数过大".to_string());
+        }
+        let mem_min_mib = parse_u64(ParamField::MemMinMiB)?;
+        let mem_available_min_bytes = mem_min_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "最小可用内存数值过大".to_string())?;
+        let io_read_mib = parse_f64(ParamField::IoReadMiB)?;
+        let io_write_mib = parse_f64(ParamField::IoWriteMiB)?;
+        let mib = 1024.0 * 1024.0;
+        let to_bps = |v: f64, label: &str| -> Result<u64, String> {
+            let bytes = (v * mib).round();
+            if bytes > 1099511627776.0 {
+                return Err(format!("{label} 数值过大"));
+            }
+            Ok(bytes as u64)
+        };
+        Ok(SurvivalSettingsStatus {
+            sample_ms,
+            mem_available_min_ratio: mem_ratio_pct / 100.0,
+            mem_available_min_bytes,
+            cpu_pressure_high: cpu_psi,
+            trigger_samples: trigger_samples as u32,
+            release_samples: release_samples as u32,
+            cooldown_secs,
+            rearm_secs,
+            release_mem_margin_ratio: release_margin_pct / 100.0,
+            release_pressure_ratio: release_pressure_pct / 100.0,
+            max_offenders: max_offenders as usize,
+            reserve_cpus,
+            apply_io_limits: self.apply_io_limits,
+            offender_io_read_bps: to_bps(io_read_mib, "限制读速率")?,
+            offender_io_write_bps: to_bps(io_write_mib, "限制写速率")?,
+            offender_io_read_iops: parse_u64(ParamField::IoReadIops)?,
+            offender_io_write_iops: parse_u64(ParamField::IoWriteIops)?,
+            enable_memory_max: self.enable_memory_max,
+        })
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
@@ -212,7 +576,7 @@ impl App {
                         Message::StatusLoaded,
                     ));
                 }
-                if self.tab == Tab::History
+                if matches!(self.tab, Tab::History | Tab::Overview)
                     && !self.history_inflight
                     && self.last_history.elapsed() >= Duration::from_secs(10)
                 {
@@ -274,7 +638,10 @@ impl App {
                     self.notify_feedback = None;
                 }
                 let mut tasks = Vec::new();
-                if tab == Tab::History && !self.history_inflight {
+                let want_history = tab == Tab::History
+                    || (tab == Tab::Overview
+                        && self.last_history.elapsed() >= Duration::from_secs(10));
+                if want_history && !self.history_inflight {
                     self.history_inflight = true;
                     self.last_history = Instant::now();
                     tasks.push(Task::perform(
@@ -299,6 +666,7 @@ impl App {
                     Ok(status) => {
                         self.online = is_online(&status, self.now_ms);
                         self.status_error = None;
+                        self.sync_survival_form(&status);
                         self.sync_managed(&status);
                         self.status = Some(status);
                     }
@@ -392,11 +760,18 @@ impl App {
                 if self.saving {
                     return Task::none();
                 }
+                let survival = match self.build_survival_settings() {
+                    Ok(settings) => settings,
+                    Err(e) => {
+                        self.feedback = Some(Feedback { ok: false, text: e });
+                        return Task::none();
+                    }
+                };
                 self.saving = true;
                 self.feedback = None;
                 let list: Vec<String> = self.selected.iter().cloned().collect();
                 Task::perform(
-                    async move { ipc::save_protected_processes(list) },
+                    async move { ipc::save_protection_settings(list, survival) },
                     Message::Saved,
                 )
             }
@@ -405,15 +780,59 @@ impl App {
                 match result {
                     Ok(msg) => {
                         self.dirty = false;
+                        self.params_dirty = false;
                         self.feedback = Some(Feedback {
                             ok: true,
                             text: msg,
                         });
+                        Task::perform(async { ipc::fetch_status() }, Message::StatusLoaded)
                     }
                     Err(e) => {
                         self.feedback = Some(Feedback { ok: false, text: e });
+                        Task::none()
                     }
                 }
+            }
+            Message::SelectProtectionLevel(level) => {
+                if !matches!(level, ProtectionLevel::Custom) {
+                    let values = level.values();
+                    self.apply_survival_to_form(&values);
+                    self.protection_level = level;
+                    self.params_dirty = true;
+                    self.feedback = None;
+                }
+                Task::none()
+            }
+            Message::ParamChanged(field, value) => {
+                self.params.insert(field, value);
+                self.protection_level = ProtectionLevel::Custom;
+                self.params_dirty = true;
+                self.feedback = None;
+                Task::none()
+            }
+            Message::ToggleApplyIoLimits(value) => {
+                self.apply_io_limits = value;
+                self.protection_level = ProtectionLevel::Custom;
+                self.params_dirty = true;
+                self.feedback = None;
+                Task::none()
+            }
+            Message::ToggleMemoryMax(value) => {
+                self.enable_memory_max = value;
+                self.protection_level = ProtectionLevel::Custom;
+                self.params_dirty = true;
+                self.feedback = None;
+                Task::none()
+            }
+            Message::ResetParams => {
+                let defaults = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.survival_settings.clone())
+                    .unwrap_or_default();
+                self.apply_survival_to_form(&defaults);
+                self.params_dirty = false;
+                self.feedback = None;
                 Task::none()
             }
             Message::RangeSelected(idx) => {
@@ -962,9 +1381,9 @@ impl App {
             .iter()
             .filter(|r| matches!(r, HistoryRecord::Event { .. }))
             .rev()
-            .take(6)
+            .take(8)
             .collect();
-        let mut event_col = column![].spacing(2);
+        let mut event_col = column![].spacing(0).width(Fill);
         if recent_events.is_empty() {
             event_col = event_col.push(
                 text("暂无历史事件（守护进程启动、触发保活、释放限制时会自动记录）")
@@ -972,6 +1391,7 @@ impl App {
                     .color(C_MUTED_2),
             );
         } else {
+            event_col = event_col.push(event_table_header());
             for record in recent_events {
                 if let HistoryRecord::Event {
                     ts,
@@ -981,30 +1401,32 @@ impl App {
                     ..
                 } = record
                 {
-                    let mut detail = String::new();
-                    if !reasons.is_empty() {
-                        detail.push_str(&format!("原因：{}", reasons.join("、")));
-                    }
-                    if !offenders.is_empty() {
-                        if !detail.is_empty() {
-                            detail.push_str(" · ");
-                        }
-                        detail.push_str(&format!("对象：{}", offenders.join("；")));
-                    }
-                    event_col = event_col.push(event_row(*ts, event, detail, self.now_ms));
+                    event_col = event_col.push(event_table_row(*ts, event, reasons, offenders));
                 }
             }
         }
         let events_card = card(
             column![
-                text("最近事件").size(14).color(C_TEXT),
-                text("来自守护进程历史记录的最近 6 条状态变化")
-                    .size(11.5)
-                    .color(C_MUTED_2),
-                space::vertical().height(4),
+                row![
+                    column![
+                        text("最近事件").size(14).color(C_TEXT),
+                        text("最近 8 条状态变化；原因已翻译、限制对象折叠为进程名，完整列表见“查看全部事件”")
+                            .size(11.5)
+                            .color(C_MUTED_2),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                    button(text("查看全部事件 →").size(12).color(C_TEXT))
+                        .padding([7, 12])
+                        .style(secondary_button)
+                        .on_press(Message::Tab(Tab::History)),
+                ]
+                .align_y(Alignment::Center)
+                .width(Fill),
+                space::vertical().height(6),
                 event_col,
             ]
-            .spacing(6)
+            .spacing(4)
             .width(Fill),
         );
 
@@ -1264,7 +1686,7 @@ impl App {
                         text("PROTECTED PROCESSES").size(11).color(C_CYAN),
                         text("选择需要保活的进程").size(21).color(C_TEXT),
                         text(format!(
-                            "勾选运行中的进程或添加自定义规则；点击保存后由 root 权限的 vitalguard-rs 校验并写入 {} 并热加载合并配置。GUI 不直接写系统配置。",
+                            "勾选需要保护的进程、选择保护等级并调整详细参数；点击保存后需要输入管理员密码，通过 pkexec 由 root 身份的守护进程校验并写入 {} 后热加载。",
                             status.daemon.gui_config_path
                         ))
                         .size(12)
@@ -1298,7 +1720,7 @@ impl App {
 
         col = col.push(
             container(
-                text("基础配置中的保护规则来自 10-system.toml、20-desktop.toml 等其他文件，在这里只能查看、不能移除（数组按加载顺序追加）；本页面管理的是独立的 GUI 配置文件。保存后守护进程立即重新加载配置，下一采样周期生效。")
+                text("基础配置中的保护规则来自 10-system.toml、20-desktop.toml 等其他文件，在这里只能查看、不能移除；本页面管理独立的 GUI 配置文件。保存时需要管理员授权（pkexec 系统密码框），认证通过后由 root 守护进程原子写入并立即重新加载配置。")
                     .size(12)
                     .color(C_MUTED),
             )
@@ -1325,7 +1747,7 @@ impl App {
                 text(format!("GUI 管理的保活规则 · {}", self.selected.len()))
                     .size(14)
                     .color(C_TEXT),
-                if self.dirty {
+                if self.has_unsaved_changes() {
                     badge("未保存", C_AMBER)
                 } else {
                     space::horizontal().width(0).into()
@@ -1364,16 +1786,16 @@ impl App {
                     }),
                 button(
                     text(if self.saving {
-                        "保存中…"
+                        "认证/保存中…"
                     } else {
-                        "保存并应用"
+                        "保存并应用（需管理员密码）"
                     })
                     .size(12)
                     .color(Color::from_rgb(0.06, 0.08, 0.08)),
                 )
                 .padding([8, 14])
                 .style(primary_button)
-                .on_press_maybe(if self.dirty && !self.saving {
+                .on_press_maybe(if self.has_unsaved_changes() && !self.saving {
                     Some(Message::SaveProcesses)
                 } else {
                     None
@@ -1425,6 +1847,7 @@ impl App {
             );
         }
         col = col.push(card(selected_col));
+        col = col.push(card(self.view_protection_params(status)));
 
         // Process list card
         let mut proc_col = column![
@@ -1573,6 +1996,228 @@ impl App {
         }
         col = col.push(card(base_col));
         col.into()
+    }
+
+    fn param_grid(&self, fields: &[ParamField]) -> El<'_> {
+        let mut grid = column![].spacing(10).width(Fill);
+        for chunk in fields.chunks(3) {
+            let mut cards: Vec<El<'_>> = Vec::new();
+            for field in chunk {
+                let field = *field;
+                let value = self.params.get(&field).cloned().unwrap_or_default();
+                cards.push(
+                    container(
+                        column![
+                            row![
+                                text(field.label()).size(12).color(C_TEXT),
+                                space::horizontal().width(Fill),
+                                text(field.unit()).size(10.5).color(C_MUTED_2),
+                            ]
+                            .align_y(Alignment::Center)
+                            .width(Fill),
+                            text_input("", &value)
+                                .on_input(move |v| Message::ParamChanged(field, v))
+                                .padding([7, 9])
+                                .size(12)
+                                .width(Fill),
+                            text(field.hint()).size(10.5).color(C_MUTED_2),
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                    )
+                    .width(Length::FillPortion(1))
+                    .into(),
+                );
+            }
+            while cards.len() < 3 {
+                cards.push(space::horizontal().width(Length::FillPortion(1)).into());
+            }
+            grid = grid.push(row(cards).spacing(10).width(Fill).align_y(Alignment::Start));
+        }
+        grid.into()
+    }
+
+    fn view_protection_params(&self, status: &RuntimeStatus) -> El<'_> {
+        let mut col = column![].spacing(10).width(Fill);
+
+        col = col.push(
+            row![
+                column![
+                    text("保护等级与详细参数").size(14).color(C_TEXT),
+                    text(format!(
+                        "当前：{} · 保存后写入 {} 的 [survival]，由守护进程校验并热加载",
+                        self.protection_level.label(),
+                        status.daemon.gui_config_path
+                    ))
+                    .size(11.5)
+                    .color(C_MUTED_2),
+                ]
+                .spacing(3)
+                .width(Fill),
+                if self.params_dirty {
+                    badge("参数未保存", C_AMBER)
+                } else {
+                    badge("参数与生效值一致", C_GREEN)
+                },
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        );
+
+        let mut level_buttons: Vec<El<'_>> = Vec::new();
+        for level in ProtectionLevel::PRESETS {
+            let selected = self.protection_level == level;
+            level_buttons.push(
+                button(
+                    text(level.label())
+                        .size(12)
+                        .color(if selected { C_TEXT } else { C_MUTED }),
+                )
+                .padding([7, 13])
+                .style(move |theme, status| range_button_style(theme, status, selected))
+                .on_press(Message::SelectProtectionLevel(level))
+                .into(),
+            );
+        }
+        if self.protection_level == ProtectionLevel::Custom {
+            level_buttons.push(badge("自定义", C_VIOLET));
+        }
+        col = col.push(
+            container(
+                column![
+                    row![
+                        text("预设保护等级").size(12).color(C_TEXT),
+                        space::horizontal().width(Fill),
+                        text(self.protection_level.label()).size(12).color(C_ACCENT),
+                    ]
+                    .width(Fill)
+                    .align_y(Alignment::Center),
+                    row(level_buttons).spacing(6),
+                    text(self.protection_level.desc()).size(11.5).color(C_MUTED),
+                ]
+                .spacing(7)
+                .width(Fill),
+            )
+            .padding([10, 12])
+            .width(Fill)
+            .style(row_box_style),
+        );
+
+        let sections: [(&str, &[ParamField]); 3] = [
+            (
+                "触发与采样",
+                &[
+                    ParamField::SampleMs,
+                    ParamField::MemRatioPct,
+                    ParamField::MemMinMiB,
+                    ParamField::CpuPsiPct,
+                    ParamField::TriggerSamples,
+                ],
+            ),
+            (
+                "平滑退出（迟滞、分级释放与抖动退避）",
+                &[
+                    ParamField::ReleaseSamples,
+                    ParamField::CooldownSecs,
+                    ParamField::RearmSecs,
+                    ParamField::ReleaseMarginPct,
+                    ParamField::ReleasePressurePct,
+                ],
+            ),
+            (
+                "限制强度与 I/O 上限",
+                &[
+                    ParamField::MaxOffenders,
+                    ParamField::ReserveCpus,
+                    ParamField::IoReadMiB,
+                    ParamField::IoWriteMiB,
+                    ParamField::IoReadIops,
+                    ParamField::IoWriteIops,
+                ],
+            ),
+        ];
+        for (title, fields) in sections {
+            col = col.push(
+                container(
+                    column![
+                        text(title).size(12.5).color(C_CYAN),
+                        self.param_grid(fields),
+                    ]
+                    .spacing(8)
+                    .width(Fill),
+                )
+                .padding([10, 12])
+                .width(Fill)
+                .style(row_box_style),
+            );
+        }
+
+        col = col.push(
+            container(
+                column![
+                    text("限制开关").size(12.5).color(C_CYAN),
+                    checkbox(self.apply_io_limits)
+                        .label("启用 I/O 限速（offender 的 io.max 读写带宽/IOPS 上限）")
+                        .on_toggle(Message::ToggleApplyIoLimits)
+                        .size(15)
+                        .text_size(12.5),
+                    checkbox(self.enable_memory_max)
+                        .label("启用 memory.max 硬上限（可能 OOM-kill 重负载任务，仅在极限保活场景开启）")
+                        .on_toggle(Message::ToggleMemoryMax)
+                        .size(15)
+                        .text_size(12.5),
+                ]
+                .spacing(8)
+                .width(Fill),
+            )
+            .padding([10, 12])
+            .width(Fill)
+            .style(row_box_style),
+        );
+
+        col = col.push(
+            row![
+                button(text("恢复当前生效值").size(12).color(C_TEXT))
+                    .padding([8, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if self.params_dirty && !self.saving {
+                        Some(Message::ResetParams)
+                    } else {
+                        None
+                    }),
+                space::horizontal().width(Fill),
+                button(
+                    text(if self.saving {
+                        "认证/保存中…"
+                    } else {
+                        "保存全部修改（需管理员密码）"
+                    })
+                    .size(12)
+                    .color(Color::from_rgb(0.06, 0.08, 0.08)),
+                )
+                .padding([8, 14])
+                .style(primary_button)
+                .on_press_maybe(if self.has_unsaved_changes() && !self.saving {
+                    Some(Message::SaveProcesses)
+                } else {
+                    None
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        );
+
+        column![
+            col,
+            text("提示：保护等级只是快捷预设，选择后仍可手动修改任意详细参数；手动修改会切换为“自定义”。所有修改都需管理员密码认证后由 root 守护进程校验并原子写入，不会直接由 GUI 写入系统配置。")
+                .size(11)
+                .color(C_MUTED_2),
+        ]
+        .spacing(8)
+        .width(Fill)
+        .into()
     }
 
     fn view_settings(&self) -> El<'_> {
@@ -2064,42 +2709,26 @@ impl App {
         ));
 
         // Timeline
-        let mut timeline = column![].spacing(2).width(Fill);
+        let mut timeline = column![].spacing(0).width(Fill);
         if events.is_empty() {
             timeline = timeline.push(text("当前时间范围内暂无事件").size(12).color(C_MUTED_2));
         } else {
-            for (ts, event, reasons, offenders) in events.iter().rev().take(120) {
-                let mut detail = String::new();
-                if !reasons.is_empty() {
-                    detail.push_str(&format!("原因：{}", reasons.join("、")));
-                }
-                if !offenders.is_empty() {
-                    if !detail.is_empty() {
-                        detail.push_str(" · ");
-                    }
-                    detail.push_str(&format!(
-                        "对象：{}",
-                        offenders
-                            .iter()
-                            .map(|o| short_cgroup(o))
-                            .collect::<Vec<_>>()
-                            .join("；")
-                    ));
-                }
-                timeline = timeline.push(event_row(**ts, event, detail, self.now_ms));
+            for (ts, event, reasons, offenders) in events.iter().rev() {
+                timeline = timeline.push(event_table_row(**ts, event.as_str(), reasons, offenders));
             }
         }
         col = col.push(card(
             column![
-                text(format!("事件时间线 · 当前区间 {} 条", events.len()))
+                text(format!("事件时间线 · 当前区间全部 {} 条", events.len()))
                     .size(14)
                     .color(C_TEXT),
-                text("按时间倒序显示最近 120 条事件")
+                text("按时间倒序显示当前区间的全部事件；长名称折叠为进程名并使用表格列展示")
                     .size(11.5)
                     .color(C_MUTED_2),
                 space::vertical().height(4),
+                event_table_header(),
                 scrollable(timeline)
-                    .height(Length::Fixed(320.0))
+                    .height(Length::Fixed(380.0))
                     .width(Fill),
             ]
             .spacing(4)
@@ -2856,32 +3485,145 @@ fn legend_dot<'a>(color: Color, label: &str) -> El<'a> {
     .into()
 }
 
-fn event_row<'a>(ts: u64, event: &str, detail: String, _now_ms: u64) -> El<'a> {
-    let tone = event_tone(event);
-    let mut col = column![
-        row![
-            text("●").size(9).color(tone),
-            text(event_label(event).to_string())
-                .size(12.5)
-                .color(C_TEXT),
-            space::horizontal().width(Fill),
-            text(format_datetime(ts)).size(11).color(C_MUTED_2),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Fill),
-    ]
-    .spacing(3)
-    .width(Fill);
-    if !detail.is_empty() {
-        col = col.push(text(detail).size(11.5).color(C_MUTED));
+fn translate_reason(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("mem_available=") {
+        if let Some((avail, threshold)) = rest.split_once('<') {
+            let avail = avail.trim_end_matches("MiB");
+            let threshold = threshold
+                .trim_start_matches("release=")
+                .trim_end_matches("MiB");
+            return format!("内存 {avail} < {threshold} MiB");
+        }
+        return truncate(raw, 26);
     }
-    container(col)
-        .padding([7, 4])
+    if let Some(v) = raw.strip_prefix("psi_cpu_some=") {
+        return format!("CPU PSI {}", truncate(v, 16));
+    }
+    if let Some(v) = raw.strip_prefix("psi_mem_some=") {
+        return format!("内存 PSI {}", truncate(v, 16));
+    }
+    if let Some(v) = raw.strip_prefix("psi_io_some=") {
+        return format!("I/O PSI {}", truncate(v, 16));
+    }
+    truncate(raw, 26)
+}
+
+fn summarize_reasons(event: &str, reasons: &[String]) -> String {
+    if reasons.is_empty() {
+        return match event {
+            "released" => "压力解除，渐进恢复限制".to_string(),
+            "daemon_started" => "服务启动".to_string(),
+            "daemon_stopped" => "服务停止".to_string(),
+            _ => "—".to_string(),
+        };
+    }
+    let translated: Vec<String> = reasons.iter().map(|r| translate_reason(r)).collect();
+    let joined = if translated.len() > 2 {
+        format!("{} 等 {} 项", translated[..2].join("；"), translated.len())
+    } else {
+        translated.join("；")
+    };
+    truncate(&joined, 30)
+}
+
+fn friendly_offender_name(path: &str) -> String {
+    let raw = path.rsplit('/').next().unwrap_or(path);
+    let mut name = raw
+        .trim_end_matches(".service")
+        .trim_end_matches(".scope")
+        .trim_end_matches(".slice");
+    if let Some(stripped) = name.strip_prefix("app-") {
+        name = stripped;
+        if let Some((base, _)) = name.split_once('@') {
+            name = base;
+        }
+        if let Some(last) = name.rsplit('.').next() {
+            name = last;
+        }
+        while let Some((head, tail)) = name.rsplit_once('-') {
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                name = head;
+            } else {
+                break;
+            }
+        }
+        if let Some(idx) = name.rfind("-app")
+            && name[idx + 4..].chars().all(|c| c.is_ascii_digit())
+            && idx > 0
+        {
+            name = &name[..idx];
+        }
+    }
+    if name.is_empty() {
+        name = raw;
+    }
+    truncate(name, 16)
+}
+
+fn summarize_offenders(offenders: &[String]) -> String {
+    if offenders.is_empty() {
+        return "—".to_string();
+    }
+    let mut names: Vec<String> = Vec::new();
+    for path in offenders {
+        let name = friendly_offender_name(path);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let joined = if names.len() <= 2 {
+        names.join("、")
+    } else {
+        format!("{}、{} 等 {} 个", names[0], names[1], names.len())
+    };
+    truncate(&joined, 32)
+}
+
+fn event_table_header<'a>() -> El<'a> {
+    table_header(vec![
+        ("时间", 15),
+        ("事件", 19),
+        ("触发原因 / 状态", 32),
+        ("限制对象（进程名）", 34),
+    ])
+}
+
+fn event_table_row<'a>(ts: u64, event: &str, reasons: &[String], offenders: &[String]) -> El<'a> {
+    let tone = event_tone(event);
+    let reason = summarize_reasons(event, reasons);
+    let objects = summarize_offenders(offenders);
+    let cols = vec![
+        text(format_datetime(ts))
+            .size(11)
+            .color(C_MUTED_2)
+            .font(Font::MONOSPACE)
+            .width(Length::FillPortion(15))
+            .into(),
+        container(badge(event_label(event), tone))
+            .width(Length::FillPortion(19))
+            .into(),
+        text(reason)
+            .size(11.5)
+            .color(C_MUTED)
+            .width(Length::FillPortion(32))
+            .into(),
+        text(objects)
+            .size(11.5)
+            .color(if offenders.is_empty() {
+                C_MUTED_2
+            } else {
+                C_CYAN
+            })
+            .font(Font::MONOSPACE)
+            .width(Length::FillPortion(34))
+            .into(),
+    ];
+    container(row(cols).spacing(8).align_y(Alignment::Center).width(Fill))
+        .padding([7, 10])
         .width(Fill)
         .style(|_| container::Style {
             border: Border {
-                color: Color::from_rgba(0.58, 0.64, 0.72, 0.08),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.05),
                 width: 1.0,
                 radius: 0.0.into(),
             },
@@ -3022,6 +3764,9 @@ fn window_icon() -> Option<window::Icon> {
 }
 
 fn main() -> iced::Result {
+    if let Some(code) = ipc::run_protection_helper_if_requested() {
+        std::process::exit(code);
+    }
     // Prefer Vulkan for GPU rendering. Without this, wgpu initializes its GL
     // backend on Wayland and panics inside khronos-egl when EGL is unavailable.
     // If Vulkan has no usable adapter, Iced falls back to tiny-skia software rendering.

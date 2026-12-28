@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::collector::SystemProbe;
+use crate::gui_config::GuiSurvivalConfig;
 use crate::telemetry::{HistoryRecord, ProcessInfoStatus, RuntimeStatus, STATUS_SCHEMA_VERSION};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -41,6 +42,7 @@ const MAX_REQUEST_LINE_BYTES: u64 = 256 * 1024;
 /// Pending GUI configuration change processed by the daemon main loop.
 pub struct ControlRequest {
     pub processes: Vec<String>,
+    pub survival: Option<GuiSurvivalConfig>,
     pub reply: SyncSender<Result<String, String>>,
 }
 
@@ -198,6 +200,15 @@ impl IpcState {
 
     /// Queue a GUI config change and wait for the daemon main loop to apply it.
     pub fn submit_set_protected_processes(&self, processes: Vec<String>) -> Result<String, String> {
+        self.submit_set_protection_settings(processes, None)
+    }
+
+    /// Queue protected-process and optional survival-parameter updates.
+    pub fn submit_set_protection_settings(
+        &self,
+        processes: Vec<String>,
+        survival: Option<GuiSurvivalConfig>,
+    ) -> Result<String, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut data = self
@@ -209,6 +220,7 @@ impl IpcState {
             }
             data.control.push_back(ControlRequest {
                 processes,
+                survival,
                 reply: tx,
             });
         }
@@ -233,6 +245,7 @@ impl IpcState {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum IpcRequest {
     Status,
@@ -243,6 +256,11 @@ enum IpcRequest {
     Processes,
     SetProtectedProcesses {
         processes: Vec<String>,
+    },
+    SetProtectionSettings {
+        processes: Vec<String>,
+        #[serde(default)]
+        survival: Option<GuiSurvivalConfig>,
     },
     Ping,
 }
@@ -318,13 +336,11 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     (rc == 0).then_some(cred.uid)
 }
 
-/// Configuration changes are only accepted from root or users with an active
-/// desktop session bus (`/run/user/<uid>/bus`).
+/// Configuration changes are only accepted from root. The GUI authenticates
+/// through pkexec and applies changes via a root helper, ensuring an
+/// administrator password is required before writing system configuration.
 fn control_allowed_uid(uid: Option<u32>) -> bool {
-    let Some(uid) = uid else {
-        return false;
-    };
-    uid == 0 || Path::new(&format!("/run/user/{uid}/bus")).exists()
+    uid == Some(0)
 }
 
 fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcResponse {
@@ -352,10 +368,24 @@ fn handle_request(state: &IpcState, line: &str, peer: Option<u32>) -> IpcRespons
         IpcRequest::SetProtectedProcesses { processes } => {
             if !control_allowed_uid(peer) {
                 return IpcResponse::error(
-                    "permission denied: configuration changes require root or an active desktop session user",
+                    "permission denied: configuration changes require root authentication (pkexec)",
                 );
             }
             match state.submit_set_protected_processes(processes) {
+                Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
+                Err(e) => IpcResponse::error(e),
+            }
+        }
+        IpcRequest::SetProtectionSettings {
+            processes,
+            survival,
+        } => {
+            if !control_allowed_uid(peer) {
+                return IpcResponse::error(
+                    "permission denied: configuration changes require root authentication (pkexec)",
+                );
+            }
+            match state.submit_set_protection_settings(processes, survival) {
                 Ok(message) => IpcResponse::ok_value(&json!({ "message": message })),
                 Err(e) => IpcResponse::error(e),
             }
@@ -541,6 +571,7 @@ mod tests {
             applied_limits: vec![],
             configured_processes: vec!["sshd".to_string()],
             managed_processes: vec!["sshd".to_string()],
+            survival_settings: crate::telemetry::SurvivalSettingsStatus::default(),
         }
     }
 
@@ -699,14 +730,22 @@ mod tests {
     }
 
     #[test]
-    fn control_requires_root_or_desktop_session() {
+    fn control_requires_root() {
         assert!(control_allowed_uid(Some(0)));
         assert!(!control_allowed_uid(None));
+        assert!(!control_allowed_uid(Some(1000)));
         assert!(!control_allowed_uid(Some(u32::MAX)));
         let denied = handle_request(
             &IpcState::new(),
             r#"{"cmd":"set_protected_processes","processes":["x"]}"#,
-            Some(u32::MAX),
+            Some(1000),
+        );
+        assert!(!denied.ok);
+        assert!(denied.error.unwrap().contains("permission denied"));
+        let denied = handle_request(
+            &IpcState::new(),
+            r#"{"cmd":"set_protection_settings","processes":["x"],"survival":{"max_offenders":4}}"#,
+            Some(1000),
         );
         assert!(!denied.ok);
         assert!(denied.error.unwrap().contains("permission denied"));

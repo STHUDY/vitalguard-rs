@@ -351,9 +351,9 @@ dirty_bytes = 268435456            # 256 MiB
 ## 3. IPC 协议
 
 - 传输：Unix domain stream socket `/run/vitalguard-rs.sock`；daemon 启动时创建，退出时删除（若已存在且无监听则先清理陈旧 socket；若已有存活 daemon 则拒绝覆盖）。
-- 当前已实现 GUI/IPC 查询与保活进程配置：`{"cmd":"status"}`、`{"cmd":"history","limit":5000}`、`{"cmd":"processes"}`、`{"cmd":"ping"}`，以及受权限保护的 `{"cmd":"set_protected_processes","processes":["my-app",...]}`；响应为 `{"ok":true,"protocol_version":1,"data":...}` 或 `{"ok":false,"protocol_version":1,"error":"..."}`。
+- 当前已实现 GUI/IPC 查询与保护配置：`{"cmd":"status"}`、`{"cmd":"history","limit":5000}`、`{"cmd":"processes"}`、`{"cmd":"ping"}`，以及仅 root 可调用的 `{"cmd":"set_protected_processes","processes":["my-app",...]}` 和 `{"cmd":"set_protection_settings","processes":[...],"survival":{...}}`（`survival` 可覆盖 `[survival]` 参数，如阈值、迟滞、限制强度、I/O 上限等）；响应为 `{"ok":true,"protocol_version":1,"data":...}` 或 `{"ok":false,"protocol_version":1,"error":"..."}`。
 - `processes` 返回当前运行进程列表（pid/comm/exe/uid/cgroup/分类）。
-- `set_protected_processes` 只允许 root 或拥有 `/run/user/<uid>/bus` 的活跃桌面会话用户调用（通过 `SO_PEERCRED` 校验 UID）；daemon 校验并原子写入 `general.gui_config_path`（默认 `/etc/vitalguard-rs/50-gui.toml`），然后热加载合并配置。GUI 不直接写 `/etc`。
+- 保护配置写入命令只允许 root 调用（通过 `SO_PEERCRED` 校验 UID == 0）。`vitalguard-rs-gui` 点击保存时通过 `pkexec` 弹出管理员认证，再以 root 身份调用守护进程 IPC；daemon 校验并原子写入 `general.gui_config_path`（默认 `/etc/vitalguard-rs/50-gui.toml` 的 `[protection]` 与 `[survival]` 覆盖项），然后热加载合并配置。GUI 不直接写 `/etc`，普通用户无法绕过密码直接调用控制命令。
 - 下文的控制命令（`protect`/`limit`/`pause`/`reload` 等）仍属规划中，启用时会使用受限权限（`0600`/`0660` + 权限组）并与只读查询隔离。
 - 编码：**JSON Lines**，客户端每行一个请求对象，服务端每行一个响应对象，UTF-8。
 - 并发：每连接一个线程，请求串行处理；慢客户端不影响主循环。

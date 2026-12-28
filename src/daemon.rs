@@ -24,8 +24,8 @@ use crate::notify::{notify_engage, notify_release};
 use crate::telemetry::{
     AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HISTORY_SAMPLE_INTERVAL,
     HistoryRecord, IoLimitStatus, OffenderStatus, ProcessInfoStatus, ProtectedLimitStatus,
-    ProtectionStatus, RuntimeStatus, STATUS_SCHEMA_VERSION, SurvivalStatus, SystemStatus,
-    now_unix_ms,
+    ProtectionStatus, RuntimeStatus, STATUS_SCHEMA_VERSION, SurvivalSettingsStatus, SurvivalStatus,
+    SystemStatus, now_unix_ms,
 };
 
 /// High-frequency global pressure probe interval used while survival guard is enabled.
@@ -177,21 +177,31 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     'outer: loop {
         let tick_start = Instant::now();
         for request in ipc_state.take_control_requests() {
+            let has_survival = request.survival.is_some();
             let reply = match apply_control_request(
                 &mut cfg,
                 &mut classifier,
                 &mut config_files,
                 &gui_config_path,
                 &request.processes,
+                request.survival.as_ref(),
             ) {
                 Ok(normalized) => {
                     let count = normalized.len();
                     managed_processes = normalized;
-                    Ok(format!(
-                        "已保存并热加载：{} 条 GUI 保护进程规则已写入 {}（下一 tick 生效）",
-                        count,
-                        gui_config_path.display()
-                    ))
+                    if has_survival {
+                        Ok(format!(
+                            "已保存并热加载：{} 条保护进程规则与保护等级/参数已写入 {}（下一 tick 生效）",
+                            count,
+                            gui_config_path.display()
+                        ))
+                    } else {
+                        Ok(format!(
+                            "已保存并热加载：{} 条 GUI 保护进程规则已写入 {}（下一 tick 生效）",
+                            count,
+                            gui_config_path.display()
+                        ))
+                    }
                 }
                 Err(e) => Err(e),
             };
@@ -617,6 +627,26 @@ fn build_runtime_status(
         applied_limits,
         configured_processes: cfg.protection.critical_processes.clone(),
         managed_processes: managed_processes.to_vec(),
+        survival_settings: SurvivalSettingsStatus {
+            sample_ms: cfg.survival.sample_ms,
+            mem_available_min_ratio: cfg.survival.mem_available_min_ratio,
+            mem_available_min_bytes: cfg.survival.mem_available_min_bytes,
+            cpu_pressure_high: cfg.survival.cpu_pressure_high,
+            trigger_samples: cfg.survival.trigger_samples,
+            release_samples: cfg.survival.release_samples,
+            cooldown_secs: cfg.survival.cooldown_secs,
+            rearm_secs: cfg.survival.rearm_secs,
+            release_mem_margin_ratio: cfg.survival.release_mem_margin_ratio,
+            release_pressure_ratio: cfg.survival.release_pressure_ratio,
+            max_offenders: cfg.survival.max_offenders,
+            reserve_cpus: cfg.survival.reserve_cpus,
+            apply_io_limits: cfg.survival.apply_io_limits,
+            offender_io_read_bps: cfg.survival.offender_io_read_bps,
+            offender_io_write_bps: cfg.survival.offender_io_write_bps,
+            offender_io_read_iops: cfg.survival.offender_io_read_iops,
+            offender_io_write_iops: cfg.survival.offender_io_write_iops,
+            enable_memory_max: cfg.survival.enable_memory_max,
+        },
     }
 }
 
@@ -626,9 +656,10 @@ fn apply_control_request(
     config_files: &mut Vec<PathBuf>,
     gui_path: &Path,
     processes: &[String],
+    survival: Option<&gui_config::GuiSurvivalConfig>,
 ) -> Result<Vec<String>, String> {
     let previous = fs::read_to_string(gui_path).ok();
-    let normalized = gui_config::save_managed_processes(gui_path, processes)?;
+    let normalized = gui_config::save_protection_settings(gui_path, processes, survival)?;
     let mut files = config_files.clone();
     if !files.iter().any(|p| p == gui_path) {
         files.push(gui_path.to_path_buf());

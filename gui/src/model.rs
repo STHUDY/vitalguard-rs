@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RuntimeStatus {
@@ -17,6 +17,56 @@ pub struct RuntimeStatus {
     pub configured_processes: Vec<String>,
     #[serde(default)]
     pub managed_processes: Vec<String>,
+    #[serde(default)]
+    pub survival_settings: SurvivalSettingsStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SurvivalSettingsStatus {
+    pub sample_ms: u64,
+    pub mem_available_min_ratio: f64,
+    pub mem_available_min_bytes: u64,
+    pub cpu_pressure_high: f64,
+    pub trigger_samples: u32,
+    pub release_samples: u32,
+    pub cooldown_secs: u64,
+    pub rearm_secs: u64,
+    pub release_mem_margin_ratio: f64,
+    pub release_pressure_ratio: f64,
+    pub max_offenders: usize,
+    pub reserve_cpus: f64,
+    pub apply_io_limits: bool,
+    pub offender_io_read_bps: u64,
+    pub offender_io_write_bps: u64,
+    pub offender_io_read_iops: u64,
+    pub offender_io_write_iops: u64,
+    pub enable_memory_max: bool,
+}
+
+impl Default for SurvivalSettingsStatus {
+    fn default() -> Self {
+        Self {
+            sample_ms: 1000,
+            mem_available_min_ratio: 0.10,
+            mem_available_min_bytes: 128 * 1024 * 1024,
+            cpu_pressure_high: 40.0,
+            trigger_samples: 2,
+            release_samples: 8,
+            cooldown_secs: 5,
+            rearm_secs: 10,
+            release_mem_margin_ratio: 0.015,
+            release_pressure_ratio: 0.75,
+            max_offenders: 3,
+            reserve_cpus: 1.0,
+            apply_io_limits: true,
+            offender_io_read_bps: 50 * 1024 * 1024,
+            offender_io_write_bps: 20 * 1024 * 1024,
+            offender_io_read_iops: 2000,
+            offender_io_write_iops: 1000,
+            enable_memory_max: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

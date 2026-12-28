@@ -29,6 +29,12 @@ critical_processes = [
 # 全量采集周期（毫秒）：空闲时守护进程以 250ms 仅探测 PSI/meminfo，每 5s 做一次全量扫描；
 # 压力出现时立即全量扫描并按此周期在保活期间复核。1000 平衡开销与 Active 期响应。
 sample_ms = 1000
+# 退出保活的平滑控制（默认值，可按主机调整）：
+# - 释放迟滞：MemAvailable 需达到 触发阈值 + release_mem_margin_ratio × MemTotal 才算 calm
+# - PSI 释放阈值 = 触发阈值 × release_pressure_ratio
+# - calm 确认后先撤销 offender 上限，再撤销保护性上限，最后撤销保护（分级回退）
+# release_mem_margin_ratio = 0.015
+# release_pressure_ratio = 0.75
 # 保活模式的关键 cgroup（只调高 cpu.weight / memory.low，不被当作普通 offender）
 protected_cgroups = [
   "/system.slice/ssh.service",

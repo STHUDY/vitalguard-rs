@@ -250,11 +250,38 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         if adaptive
             && !need_full
             && survival_policy.state() == SurvivalState::Active
-            && !opts.dry_run
+            && (!opts.dry_run || survival_policy.is_recovering())
         {
-            // Keep GUI PSI/memory readings fresh between Active full scans.
-            if let Ok(probe) = collector.probe_system() {
-                ipc_state.refresh_system_status(&probe, now_unix_ms());
+            match collector.probe_system() {
+                Ok(probe) => {
+                    // Keep GUI PSI/memory readings fresh between Active full scans.
+                    if !opts.dry_run {
+                        ipc_state.refresh_system_status(&probe, now_unix_ms());
+                    }
+                    // Low-latency abort of a staged release: if pressure returns
+                    // while limits are partially relaxed, run a full scan now so
+                    // the policy snaps back to full protection immediately.
+                    if survival_policy.is_recovering()
+                        && pressure_detected(
+                            probe.memory.as_ref(),
+                            probe.memory_pressure.as_ref(),
+                            probe.cpu_pressure.as_ref(),
+                            &cfg.survival,
+                        )
+                    {
+                        need_full = true;
+                    }
+                }
+                Err(e) => {
+                    let now = Instant::now();
+                    if last_probe_error_log
+                        .map(|last| now.saturating_duration_since(last) >= PROBE_ERROR_LOG_INTERVAL)
+                        .unwrap_or(true)
+                    {
+                        last_probe_error_log = Some(now);
+                        warn!(error = %e, "fast system probe failed while active");
+                    }
+                }
             }
         }
 
@@ -307,6 +334,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                                 notify_engage(&step, classification.protected_cgroups.len());
                             } else if step.state == SurvivalState::Active
                                 && !step.released
+                                && step.recovery_stage == 0
                                 && last_active_targets
                                     .as_ref()
                                     .is_some_and(|previous| previous != &offender_paths)
@@ -329,7 +357,9 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                                 ));
                                 notify_release();
                             }
-                            last_active_targets = if step.state == SurvivalState::Active {
+                            last_active_targets = if step.state == SurvivalState::Active
+                                && step.recovery_stage == 0
+                            {
                                 Some(offender_paths)
                             } else {
                                 None

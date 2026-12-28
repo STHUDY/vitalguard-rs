@@ -119,18 +119,37 @@ pub struct SurvivalStep {
     /// Extreme-consumption protected cgroups that receive hard ceilings.
     pub protected_limits: Vec<ProtectedLimitSpec>,
     pub offenders: Vec<OffenderSpec>,
+    /// 0 = full Active limits, 1 = offender caps released, 2 = only
+    /// protections still applied. Non-zero means the guard is progressively
+    /// relaxing limits after pressure cleared (release hysteresis + staged exit).
+    pub recovery_stage: u8,
 }
+
+/// Maximum exponent applied to the calm-dwell requirement after repeated rapid
+/// release -> re-engage cycles (1x, 2x, 4x).
+const MAX_FLAP_BACKOFF: u32 = 2;
+/// Minimum window used to detect flapping between release and re-engage.
+const FLAP_WINDOW_MIN_SECS: u64 = 60;
 
 /// Pure survival-guard state machine (testable without cgroupfs).
 pub struct SurvivalPolicy {
     state: SurvivalState,
     high_count: u32,
+    /// Leaky-bucket calm credit while Active (incremented on calm samples,
+    /// decremented in the hysteresis deadband, reset on fresh pressure).
     low_count: u32,
     active_since: Option<Instant>,
     last_release: Option<Instant>,
     protection: Vec<ProtectionSpec>,
     protected_limits: Vec<ProtectedLimitSpec>,
     offenders: Vec<OffenderSpec>,
+    /// 0 = full Active limits; 1 = offender caps relaxed; 2 = also protected
+    /// limits relaxed (only protections remain).
+    recovery_stage: u8,
+    /// Calm credit for advancing the current recovery stage.
+    stage_calm: u32,
+    /// Number of recent release -> re-engage flaps (exponential backoff).
+    flap_count: u32,
 }
 
 impl SurvivalPolicy {
@@ -144,6 +163,9 @@ impl SurvivalPolicy {
             protection: Vec::new(),
             protected_limits: Vec::new(),
             offenders: Vec::new(),
+            recovery_stage: 0,
+            stage_calm: 0,
+            flap_count: 0,
         }
     }
 
@@ -174,12 +196,26 @@ impl SurvivalPolicy {
         }
     }
 
+    /// True while an Active guard is progressively relaxing its limits.
+    pub fn is_recovering(&self) -> bool {
+        self.state == SurvivalState::Active && self.recovery_stage > 0
+    }
+
+    /// Current recovery stage (0 = full limits, 1/2 = staged relaxation).
+    pub fn recovery_stage(&self) -> u8 {
+        self.recovery_stage
+    }
+
     /// 推进保活状态机并返回本次决策（纯逻辑，不触碰 cgroupfs）。
     ///
     /// * `Idle`：连续 `trigger_samples` 次压力成立且能选出 offender 时进入 Active；
     ///   若只有压力但没有可限制对象则保持 Idle，避免无意义保护。
-    /// * `Active`：保持触发时确定的保护/上限集合；压力消失连续 `release_samples` 次
-    ///   且持续超过 `cooldown_secs` 后释放，并记录 `last_release` 进入 rearm 冷却。
+    /// * `Active`：压力持续时保持/重选保护与上限；压力回落后采用双阈值迟滞
+    ///   （`release_mem_margin_ratio` / `release_pressure_ratio`）和漏桶 calm 信用，
+    ///   连续 `release_samples` 次确认 calm 且持续超过 `cooldown_secs` 后先进入
+    ///   分级释放（先撤销 offender 上限，再撤销保护性上限，最后撤销保护并回到
+    ///   Idle）。释放完成时记录 `last_release`，短时间内再次触发会按指数退避
+    ///   延长下一次的 calm 确认时长，避免在阈值附近来回抖动。
     pub fn step(
         &mut self,
         snapshot: &Snapshot,
@@ -232,10 +268,23 @@ impl SurvivalPolicy {
                             self.high_count = 0;
                             return Self::step_result(self, false, false, reasons);
                         }
+                        if let Some(prev_release) = self.last_release {
+                            let window = Duration::from_secs(flap_window_secs(cfg));
+                            if now.saturating_duration_since(prev_release) < window {
+                                self.flap_count =
+                                    self.flap_count.saturating_add(1).min(MAX_FLAP_BACKOFF);
+                            } else {
+                                self.flap_count = 0;
+                            }
+                        } else {
+                            self.flap_count = 0;
+                        }
                         self.state = SurvivalState::Active;
                         self.active_since = Some(now);
                         self.high_count = 0;
                         self.low_count = 0;
+                        self.recovery_stage = 0;
+                        self.stage_calm = 0;
                         self.protection = build_protection(cfg, extra_protected);
                         self.protected_limits = select_protected_limits(
                             snapshot,
@@ -252,30 +301,14 @@ impl SurvivalPolicy {
                 }
             }
             SurvivalState::Active => {
-                // Global memory/IO PSI can stay inflated by tasks throttled by
-                // the limits we applied; use MemAvailable headroom + CPU PSI
-                // for release decisions (memory PSI is only an idle fallback).
+                // Fast attack: any engage-threshold pressure immediately resets
+                // the calm/recovery progress and re-tightens full limits.
                 let (reasons, memory_pressure) = pressure_reasons(snapshot, cfg);
-                if reasons.is_empty() {
-                    self.low_count = self.low_count.saturating_add(1);
-                    self.high_count = 0;
-                    let elapsed = self
-                        .active_since
-                        .map(|t| now.saturating_duration_since(t).as_secs())
-                        .unwrap_or(0);
-                    if self.low_count >= cfg.release_samples && elapsed >= cfg.cooldown_secs {
-                        self.state = SurvivalState::Idle;
-                        self.protection.clear();
-                        self.protected_limits.clear();
-                        self.offenders.clear();
-                        self.active_since = None;
-                        self.last_release = Some(now);
-                        self.low_count = 0;
-                        return Self::step_result(self, false, true, reasons);
-                    }
-                } else {
+                if !reasons.is_empty() {
                     self.high_count = self.high_count.saturating_add(1);
                     self.low_count = 0;
+                    self.recovery_stage = 0;
+                    self.stage_calm = 0;
                     // Re-evaluate targets while pressure persists so a new heavy
                     // cgroup replaces an old offender that has gone idle.
                     self.protection = build_protection(cfg, extra_protected);
@@ -288,8 +321,57 @@ impl SurvivalPolicy {
                     );
                     self.offenders =
                         select_offenders(snapshot, cfg, cores, memory_pressure, extra_protected);
+                    return Self::step_result(self, false, false, reasons);
                 }
-                Self::step_result(self, false, false, reasons)
+
+                // Deadband / hysteresis zone: pressure is below engage level but
+                // not yet calm enough to release. Hold current limits, leak calm
+                // credit slowly instead of resetting it abruptly.
+                if !release_blocking_reasons(snapshot, cfg).is_empty() {
+                    self.high_count = 0;
+                    self.low_count = self.low_count.saturating_sub(1);
+                    self.stage_calm = self.stage_calm.saturating_sub(1);
+                    return Self::step_result(self, false, false, Vec::new());
+                }
+
+                // Calm: accumulate credit, then relax limits in stages so exit
+                // is gradual and can be aborted instantly on re-pressure.
+                self.high_count = 0;
+                let elapsed = self
+                    .active_since
+                    .map(|t| now.saturating_duration_since(t).as_secs())
+                    .unwrap_or(0);
+                if self.recovery_stage == 0 {
+                    self.low_count = self.low_count.saturating_add(1);
+                    let needed = calm_samples_required(cfg, self.flap_count);
+                    if self.low_count >= needed && elapsed >= cfg.cooldown_secs {
+                        self.low_count = 0;
+                        self.stage_calm = 0;
+                        self.recovery_stage = 1;
+                    }
+                } else {
+                    self.stage_calm = self.stage_calm.saturating_add(1);
+                    let stage_needed = stage_calm_samples_required(cfg, self.flap_count);
+                    if self.stage_calm >= stage_needed {
+                        self.stage_calm = 0;
+                        if self.recovery_stage == 1 {
+                            self.recovery_stage = 2;
+                        } else {
+                            self.state = SurvivalState::Idle;
+                            self.protection.clear();
+                            self.protected_limits.clear();
+                            self.offenders.clear();
+                            self.active_since = None;
+                            self.last_release = Some(now);
+                            self.low_count = 0;
+                            self.high_count = 0;
+                            self.recovery_stage = 0;
+                            self.stage_calm = 0;
+                            return Self::step_result(self, false, true, Vec::new());
+                        }
+                    }
+                }
+                Self::step_result(self, false, false, Vec::new())
             }
         }
     }
@@ -300,14 +382,32 @@ impl SurvivalPolicy {
         released: bool,
         reasons: Vec<String>,
     ) -> SurvivalStep {
+        let (protection, protected_limits, offenders) = if policy.state == SurvivalState::Idle {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            match policy.recovery_stage {
+                0 => (
+                    policy.protection.clone(),
+                    policy.protected_limits.clone(),
+                    policy.offenders.clone(),
+                ),
+                1 => (
+                    policy.protection.clone(),
+                    policy.protected_limits.clone(),
+                    Vec::new(),
+                ),
+                _ => (policy.protection.clone(), Vec::new(), Vec::new()),
+            }
+        };
         SurvivalStep {
             state: policy.state,
             reasons,
             newly_engaged,
             released,
-            protection: policy.protection.clone(),
-            protected_limits: policy.protected_limits.clone(),
-            offenders: policy.offenders.clone(),
+            protection,
+            protected_limits,
+            offenders,
+            recovery_stage: policy.recovery_stage,
         }
     }
 }
@@ -322,6 +422,69 @@ fn memory_available_limit_bytes(total_kb: u64, cfg: &SurvivalConfig) -> u64 {
     let total_bytes = total_kb.saturating_mul(1024);
     let ratio_min = (total_bytes as f64 * cfg.mem_available_min_ratio) as u64;
     cfg.mem_available_min_bytes.max(ratio_min)
+}
+
+/// Extra free-memory headroom above the engage threshold required for an
+/// Active guard to count a sample as calm (hysteresis band).
+fn release_memory_limit_bytes(total_kb: u64, cfg: &SurvivalConfig) -> u64 {
+    let engage = memory_available_limit_bytes(total_kb, cfg);
+    let total_bytes = total_kb.saturating_mul(1024);
+    let margin = (total_bytes as f64 * cfg.release_mem_margin_ratio) as u64;
+    engage.saturating_add(margin)
+}
+
+/// Reasons that keep an Active guard from considering the system calm.
+/// Uses lower pressure thresholds than `pressure_reasons` (hysteresis).
+fn release_blocking_reasons(snapshot: &Snapshot, cfg: &SurvivalConfig) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(mem) = &snapshot.memory {
+        let avail = mem.available_kb.saturating_mul(1024);
+        let release = release_memory_limit_bytes(mem.total_kb, cfg);
+        if avail < release {
+            reasons.push(format!(
+                "mem_available={}MiB<release={}MiB",
+                avail / (1024 * 1024),
+                release / (1024 * 1024)
+            ));
+        }
+    }
+    if snapshot.memory.is_none()
+        && let Some(p) = &snapshot.memory_pressure
+        && cfg.mem_pressure_high > 0.0
+    {
+        let release = cfg.mem_pressure_high * cfg.release_pressure_ratio;
+        if p.some.avg10 >= release {
+            reasons.push(format!("psi_mem_some={:.2}%>=release", p.some.avg10));
+        }
+    }
+    if let Some(p) = &snapshot.cpu_pressure
+        && cfg.cpu_pressure_high > 0.0
+    {
+        let release = cfg.cpu_pressure_high * cfg.release_pressure_ratio;
+        if p.some.avg10 >= release {
+            reasons.push(format!("psi_cpu_some={:.2}%>=release", p.some.avg10));
+        }
+    }
+    reasons
+}
+
+fn flap_window_secs(cfg: &SurvivalConfig) -> u64 {
+    cfg.rearm_secs.saturating_mul(6).max(FLAP_WINDOW_MIN_SECS)
+}
+
+fn backoff_multiplier(flap_count: u32) -> u32 {
+    1u32 << flap_count.min(MAX_FLAP_BACKOFF)
+}
+
+fn calm_samples_required(cfg: &SurvivalConfig, flap_count: u32) -> u32 {
+    cfg.release_samples
+        .saturating_mul(backoff_multiplier(flap_count))
+}
+
+fn stage_calm_samples_required(cfg: &SurvivalConfig, flap_count: u32) -> u32 {
+    (cfg.release_samples / 4)
+        .max(1)
+        .saturating_mul(backoff_multiplier(flap_count))
 }
 
 /// Fast boolean check of the same pressure conditions used by
@@ -2007,6 +2170,248 @@ mod tests {
         assert!(
             engaged,
             "guard should be able to re-engage after rearm_secs"
+        );
+    }
+
+    #[test]
+    fn hysteresis_and_staged_release_are_smooth() {
+        let mut cfg = SurvivalConfig {
+            cooldown_secs: 1,
+            release_samples: 4,
+            ..SurvivalConfig::default()
+        };
+        cfg.mem_available_min_bytes = 128 * 1024 * 1024;
+        cfg.mem_available_min_ratio = 0.0;
+        cfg.release_mem_margin_ratio = 0.02;
+        cfg.protected_cgroups = vec!["/system.slice/protected.service".to_string()];
+
+        let mut policy = SurvivalPolicy::new();
+        let mut t = Instant::now();
+        let pressure = snapshot(
+            mem(700, 40),
+            vec![
+                cg(
+                    "/user.slice/u/session-heavy.scope",
+                    150.0,
+                    10 << 20,
+                    128 << 20,
+                ),
+                cg("/system.slice/protected.service", 190.0, 1 << 20, 16 << 20),
+            ],
+            0.0,
+        );
+        // 132 MiB is above the 128 MiB engage threshold but below the
+        // 142 MiB hysteresis release threshold.
+        let warm = snapshot(mem(700, 132), vec![], 0.0);
+        let calm = snapshot(mem(700, 300), vec![], 0.0);
+
+        policy.step(&pressure, &cfg, t, 2);
+        t += Duration::from_secs(1);
+        let step = policy.step(&pressure, &cfg, t, 2);
+        assert_eq!(step.state, SurvivalState::Active);
+
+        for _ in 0..10 {
+            t += Duration::from_secs(1);
+            let step = policy.step(&warm, &cfg, t, 2);
+            assert_eq!(
+                step.state,
+                SurvivalState::Active,
+                "deadband must hold limits"
+            );
+            assert_eq!(step.recovery_stage, 0);
+            assert!(!step.released);
+            assert!(!step.offenders.is_empty());
+        }
+
+        let mut seen_stage1 = false;
+        let mut seen_stage2 = false;
+        let mut released = false;
+        for _ in 0..30 {
+            t += Duration::from_secs(1);
+            let step = policy.step(&calm, &cfg, t, 2);
+            if step.released {
+                assert_eq!(step.state, SurvivalState::Idle);
+                assert!(step.protection.is_empty());
+                assert!(step.protected_limits.is_empty());
+                assert!(step.offenders.is_empty());
+                released = true;
+                break;
+            }
+            if step.recovery_stage == 1 {
+                seen_stage1 = true;
+                assert!(step.offenders.is_empty(), "offender caps released first");
+                assert!(!step.protection.is_empty());
+                assert!(!step.protected_limits.is_empty());
+            } else if step.recovery_stage == 2 {
+                seen_stage2 = true;
+                assert!(step.offenders.is_empty());
+                assert!(
+                    step.protected_limits.is_empty(),
+                    "protected limits released next"
+                );
+                assert!(!step.protection.is_empty());
+            }
+        }
+        assert!(released, "guard should eventually finish staged release");
+        assert!(
+            seen_stage1 && seen_stage2,
+            "both staged recovery steps should occur"
+        );
+    }
+
+    #[test]
+    fn hysteresis_absorbs_noise_around_threshold() {
+        // Mirrors the 31 GiB desktop case: 10% threshold ~= 3100 MiB and the
+        // 1.5% hysteresis band pushes release to ~3565 MiB. Noise oscillating
+        // just above the trigger must not cause repeated release/re-engage.
+        let mut cfg = SurvivalConfig {
+            cooldown_secs: 0,
+            release_samples: 2,
+            ..SurvivalConfig::default()
+        };
+        cfg.mem_available_min_bytes = 1024 * 1024 * 1024;
+        cfg.mem_available_min_ratio = 0.10;
+        cfg.release_mem_margin_ratio = 0.015;
+
+        let heavy = || {
+            snapshot(
+                mem(31_000, 3_050),
+                vec![cg("/user.slice/u/heavy.scope", 150.0, 10 << 20, 1 << 30)],
+                0.0,
+            )
+        };
+        let noisy = snapshot(mem(31_000, 3_300), vec![], 0.0);
+        let mut policy = SurvivalPolicy::new();
+        let mut t = Instant::now();
+        policy.step(&heavy(), &cfg, t, 4);
+        t += Duration::from_secs(1);
+        let step = policy.step(&heavy(), &cfg, t, 4);
+        assert_eq!(step.state, SurvivalState::Active);
+
+        for _ in 0..40 {
+            t += Duration::from_secs(1);
+            let step = policy.step(&noisy, &cfg, t, 4);
+            assert_eq!(
+                step.state,
+                SurvivalState::Active,
+                "3300 MiB is above trigger but inside the 3565 MiB hysteresis band"
+            );
+            assert!(!step.released);
+        }
+    }
+
+    #[test]
+    fn pressure_spike_aborts_staged_release() {
+        let mut cfg = SurvivalConfig {
+            cooldown_secs: 0,
+            release_samples: 2,
+            ..SurvivalConfig::default()
+        };
+        cfg.mem_available_min_bytes = 128 * 1024 * 1024;
+        cfg.mem_available_min_ratio = 0.0;
+        cfg.release_mem_margin_ratio = 0.02;
+
+        let pressure = snapshot(
+            mem(700, 40),
+            vec![cg(
+                "/user.slice/u/session-heavy.scope",
+                150.0,
+                10 << 20,
+                128 << 20,
+            )],
+            0.0,
+        );
+        let calm = snapshot(mem(700, 300), vec![], 0.0);
+        let mut policy = SurvivalPolicy::new();
+        let mut t = Instant::now();
+        policy.step(&pressure, &cfg, t, 2);
+        t += Duration::from_secs(1);
+        assert_eq!(
+            policy.step(&pressure, &cfg, t, 2).state,
+            SurvivalState::Active
+        );
+        // Advance until the guard enters recovery stage 1 (caps relaxed).
+        let mut in_recovery = false;
+        for _ in 0..10 {
+            t += Duration::from_secs(1);
+            let step = policy.step(&calm, &cfg, t, 2);
+            if step.recovery_stage >= 1 {
+                in_recovery = true;
+                assert!(step.offenders.is_empty());
+                break;
+            }
+        }
+        assert!(in_recovery);
+        // Sudden pressure spike snaps back to full limits on the very next step.
+        t += Duration::from_secs(1);
+        let step = policy.step(&pressure, &cfg, t, 2);
+        assert_eq!(step.state, SurvivalState::Active);
+        assert_eq!(step.recovery_stage, 0);
+        assert!(!step.offenders.is_empty());
+    }
+
+    #[test]
+    fn rapid_reengage_backs_off_calm_requirement() {
+        let mut cfg = SurvivalConfig {
+            cooldown_secs: 0,
+            release_samples: 2,
+            rearm_secs: 1,
+            ..SurvivalConfig::default()
+        };
+        cfg.mem_available_min_bytes = 128 * 1024 * 1024;
+        cfg.mem_available_min_ratio = 0.0;
+        cfg.release_mem_margin_ratio = 0.0;
+
+        let pressure = snapshot(
+            mem(700, 40),
+            vec![cg(
+                "/user.slice/u/session-heavy.scope",
+                150.0,
+                10 << 20,
+                128 << 20,
+            )],
+            0.0,
+        );
+        let calm = snapshot(mem(700, 300), vec![], 0.0);
+        let mut policy = SurvivalPolicy::new();
+        let mut t = Instant::now();
+
+        policy.step(&pressure, &cfg, t, 2);
+        t += Duration::from_secs(1);
+        assert_eq!(
+            policy.step(&pressure, &cfg, t, 2).state,
+            SurvivalState::Active
+        );
+        let mut first_calm_ticks = 0;
+        for _ in 0..20 {
+            t += Duration::from_secs(1);
+            first_calm_ticks += 1;
+            if policy.step(&calm, &cfg, t, 2).released {
+                break;
+            }
+        }
+        assert!(policy.state() == SurvivalState::Idle);
+        assert_eq!(policy.flap_count, 0);
+
+        // Re-engage quickly (after rearm but inside the flap window).
+        t += Duration::from_secs(2);
+        policy.step(&pressure, &cfg, t, 2);
+        t += Duration::from_secs(1);
+        let step = policy.step(&pressure, &cfg, t, 2);
+        assert!(step.newly_engaged);
+        assert_eq!(policy.flap_count, 1);
+
+        let mut second_calm_ticks = 0;
+        for _ in 0..30 {
+            t += Duration::from_secs(1);
+            second_calm_ticks += 1;
+            if policy.step(&calm, &cfg, t, 2).released {
+                break;
+            }
+        }
+        assert!(
+            second_calm_ticks >= first_calm_ticks * 2,
+            "rapid re-engage must require longer calm dwell: first={first_calm_ticks}, second={second_calm_ticks}"
         );
     }
 

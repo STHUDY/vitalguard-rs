@@ -19,7 +19,7 @@
 
 主要依据内存余量与 CPU 压力进入保活状态（磁盘 I/O 作为触发后的限制维度，不使用会被自身限流放大的全局 I/O PSI 作为触发信号）：
 
-- **触发信号**：主要使用 `MemAvailable` 余量与 CPU PSI（`some avg10`），不使用会被自身限流放大的全局 memory/IO PSI；连续多次满足压力且存在可限流对象才进入 Active。
+- **触发信号**：主要使用 `MemAvailable` 余量与 CPU PSI（`some avg10`），不使用会被自身限流放大的全局 memory/IO PSI；连续多次满足压力且存在可限流对象才进入 Active。退出采用双阈值迟滞、漏桶 calm 确认与分级释放，避免在阈值附近反复触发/释放。
 - **保护关键 cgroup**：对配置的 `protected_cgroups` 提高 `cpu.weight` 与 `memory.low`，让 SSH、登录、桌面合成器等关键服务获得更多调度机会。
 - **限制重负载 cgroup**：对非受保护、非排除的叶子 cgroup 按资源占用评分，取前 `max_offenders` 个，施加 `cpu.max`、动态计算的 `memory.high`，可选 `memory.max`，以及可选的 `io.max`。
 - **保护性上限**：受保护 cgroup 自身若出现超高占用（CPU、内存或 I/O 达到阈值），也会按触发维度启用硬上限，避免被保活对象自身的异常拖垮整机。

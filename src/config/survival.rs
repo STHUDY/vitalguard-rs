@@ -25,6 +25,15 @@ pub struct SurvivalConfig {
     /// Minimum time after a release before the guard may engage again
     /// (lets PSI moving averages decay and avoids engage/release flapping).
     pub rearm_secs: u64,
+    /// Extra free-memory headroom required before an Active guard counts a
+    /// sample as "calm", expressed as a fraction of MemTotal. Together with
+    /// `release_pressure_ratio` this implements release hysteresis so pressure
+    /// hovering near the trigger threshold does not cause rapid flapping.
+    pub release_mem_margin_ratio: f64,
+    /// PSI release threshold as a fraction of the engage threshold
+    /// (`cpu_pressure_high` / fallback `mem_pressure_high`). Default 0.75 makes
+    /// the guard release only after pressure falls clearly below the trigger.
+    pub release_pressure_ratio: f64,
     pub protected_cgroups: Vec<String>,
     pub exclude_cgroups: Vec<String>,
     pub reserve_cpus: f64,
@@ -76,6 +85,8 @@ impl Default for SurvivalConfig {
             release_samples: 8,
             cooldown_secs: 5,
             rearm_secs: 10,
+            release_mem_margin_ratio: 0.015,
+            release_pressure_ratio: 0.75,
             // 不在代码中写死任何默认进程/cgroup 名单；由配置文件（config/*.toml）提供。
             protected_cgroups: Vec::new(),
             exclude_cgroups: Vec::new(),

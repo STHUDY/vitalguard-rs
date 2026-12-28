@@ -252,9 +252,11 @@ mem_pressure_high = 10.0           # 仅 /proc/meminfo 不可用时的内存 PSI
 cpu_pressure_high = 40.0           # CPU PSI some avg10 触发阈值（%）
 io_pressure_high = 30.0            # 保留字段（保活模式不使用全局 I/O PSI，避免自身限流虚高）
 trigger_samples = 2
-release_samples = 8
+release_samples = 8                # 连续 calm 样本数（分级释放也按此值的 1/4 推进）
 cooldown_secs = 5
 rearm_secs = 10                    # 释放后至少 10s 才允许重新进入
+release_mem_margin_ratio = 0.015   # 释放迟滞：MemAvailable 需达到 触发阈值 + 1.5%×MemTotal 才算 calm
+release_pressure_ratio = 0.75      # PSI 释放阈值 = 触发阈值 × 0.75（低于该值才算 calm）
 protected_cgroups = [
   "/system.slice/ssh.service",
   "/system.slice/systemd-logind.service",
@@ -306,7 +308,7 @@ dirty_bytes = 268435456            # 256 MiB
 ```
 
 校验规则（启动/重载时检查，失败退出码 2）：
-- `interval_ms ∈ [250, 5000]`；`psi_low < psi_high`；`enter_samples/release_samples/tighten_after_samples ≥ 1`；`tighten_factor ∈ (0, 1)`；`cooldown_secs ≥ 0`；`max_throttled ≥ 1`。
+- `interval_ms ∈ [250, 5000]`；`release_mem_margin_ratio ∈ [0, 0.25]`；`release_pressure_ratio ∈ [0, 1]`；`psi_low < psi_high`；`enter_samples/release_samples/tighten_after_samples ≥ 1`；`tighten_factor ∈ (0, 1)`；`cooldown_secs ≥ 0`；`max_throttled ≥ 1`。
 - 每个 `floor_* ≤ 对应初始上限`（仅对已设置的维度校验；某维度未设置或设为 `max` 表示该维度不动态限流）。
 - `devices` 非空；每项为 `"auto"` 或 `"MAJ:MIN"`（数字）。
 - `critical_processes` 模式非空字符串；名单为空时合法（但没有关键进程保护，建议至少提供 `config/10-system.toml`）。

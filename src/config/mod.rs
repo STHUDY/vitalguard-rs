@@ -290,6 +290,8 @@ impl Config {
         }
         for (name, value) in [
             ("mem_available_min_ratio", s.mem_available_min_ratio),
+            ("release_mem_margin_ratio", s.release_mem_margin_ratio),
+            ("release_pressure_ratio", s.release_pressure_ratio),
             ("mem_pressure_high", s.mem_pressure_high),
             ("cpu_pressure_high", s.cpu_pressure_high),
             ("io_pressure_high", s.io_pressure_high),
@@ -306,6 +308,12 @@ impl Config {
         }
         if s.mem_available_min_ratio > 1.0 {
             return Err("survival.mem_available_min_ratio must be within 0..=1".to_string());
+        }
+        if s.release_mem_margin_ratio > 0.25 {
+            return Err("survival.release_mem_margin_ratio must be within 0..=0.25".to_string());
+        }
+        if !(0.0..=1.0).contains(&s.release_pressure_ratio) {
+            return Err("survival.release_pressure_ratio must be within 0..=1".to_string());
         }
         if s.memory_trigger_ratio > 1.0 {
             return Err("survival.memory_trigger_ratio must be within 0..=1".to_string());

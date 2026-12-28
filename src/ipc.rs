@@ -1,12 +1,13 @@
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::model::{HistoryRecord, ProcessInfoStatus, RuntimeStatus};
+use crate::model::{HistoryRecord, ProcessInfoStatus, RuntimeStatus, SurvivalSettingsStatus};
 
 pub fn socket_path() -> PathBuf {
     env::var_os("VITALGUARD_SOCKET")
@@ -14,10 +15,9 @@ pub fn socket_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/run/vitalguard-rs.sock"))
 }
 
-fn ipc_call(request: Value) -> Result<Value, String> {
-    let path = socket_path();
+fn ipc_call_at(path: &Path, request: Value) -> Result<Value, String> {
     let mut stream =
-        UnixStream::connect(&path).map_err(|e| format!("无法连接 {}: {e}", path.display()))?;
+        UnixStream::connect(path).map_err(|e| format!("无法连接 {}: {e}", path.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
 
@@ -49,6 +49,10 @@ fn ipc_call(request: Value) -> Result<Value, String> {
     Ok(response.get("data").cloned().unwrap_or(Value::Null))
 }
 
+fn ipc_call(request: Value) -> Result<Value, String> {
+    ipc_call_at(&socket_path(), request)
+}
+
 pub fn fetch_status() -> Result<RuntimeStatus, String> {
     let data = ipc_call(json!({ "cmd": "status" }))?;
     serde_json::from_value(data).map_err(|e| format!("解析状态数据失败: {e}"))
@@ -64,11 +68,114 @@ pub fn fetch_processes() -> Result<Vec<ProcessInfoStatus>, String> {
     serde_json::from_value(data).map_err(|e| format!("解析进程列表失败: {e}"))
 }
 
-pub fn save_protected_processes(processes: Vec<String>) -> Result<String, String> {
-    let data = ipc_call(json!({ "cmd": "set_protected_processes", "processes": processes }))?;
-    Ok(data
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("已保存并热加载")
-        .to_string())
+/// Save protected processes and survival parameters through pkexec so the
+/// system configuration is written by the root daemon only after the user
+/// authenticates with an administrator password.
+pub fn save_protection_settings(
+    processes: Vec<String>,
+    survival: SurvivalSettingsStatus,
+) -> Result<String, String> {
+    let request = json!({
+        "cmd": "set_protection_settings",
+        "processes": processes,
+        "survival": survival,
+    });
+    let payload =
+        serde_json::to_string(&request).map_err(|e| format!("序列化保护配置失败: {e}"))?;
+    run_authenticated_helper(&payload)
+}
+
+fn run_authenticated_helper(payload: &str) -> Result<String, String> {
+    let exe = env::current_exe().map_err(|e| format!("无法定位当前 GUI 可执行文件: {e}"))?;
+    let socket = socket_path();
+    let mut child = Command::new("pkexec")
+        .arg(&exe)
+        .arg("--apply-protection")
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "未找到 pkexec，请安装 polkit（例如 polkit-kde-agent / polkit-gnome）后再试"
+                    .to_string()
+            } else {
+                format!("启动管理员认证失败: {e}")
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("向认证助手发送配置失败: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待管理员认证结果失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        return Ok(if stdout.is_empty() {
+            "已保存并热加载".to_string()
+        } else {
+            stdout
+        });
+    }
+    let code = output.status.code();
+    let raw = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("退出码 {code:?}")
+    };
+    let lower = raw.to_lowercase();
+    if code == Some(126)
+        || code == Some(127)
+        || lower.contains("dismissed")
+        || lower.contains("not authorized")
+    {
+        Err(format!("管理员认证已取消或未授权（{raw}）"))
+    } else {
+        Err(raw)
+    }
+}
+
+/// Entry point used by the pkexec helper mode:
+/// `vitalguard-rs-gui --apply-protection <socket>` with the IPC JSON request
+/// on stdin. Returns Some(exit_code) when invoked in helper mode.
+pub fn run_protection_helper_if_requested() -> Option<i32> {
+    let mut args = env::args().skip(1);
+    let mode = args.next()?;
+    if mode != "--apply-protection" {
+        return None;
+    }
+    let socket = args.next().map(PathBuf::from).unwrap_or_else(socket_path);
+    let mut input = String::new();
+    if let Err(e) = io::stdin().read_to_string(&mut input) {
+        eprintln!("读取配置失败: {e}");
+        return Some(1);
+    }
+    let request: Value = match serde_json::from_str(&input) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("配置格式无效: {e}");
+            return Some(1);
+        }
+    };
+    match ipc_call_at(&socket, request) {
+        Ok(data) => {
+            let message = data
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("已保存并热加载");
+            println!("{message}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Some(1)
+        }
+    }
 }

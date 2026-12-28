@@ -728,6 +728,13 @@ impl App {
                     });
                     return Task::none();
                 }
+                if !value.chars().any(|c| c.is_alphanumeric()) {
+                    self.feedback = Some(Feedback {
+                        ok: false,
+                        text: "匹配规则必须包含至少一个字母/数字/汉字等实际进程名字符，不能只填通配符或路径分隔符（如 *、?、/*）".to_string(),
+                    });
+                    return Task::none();
+                }
                 self.selected.insert(value);
                 self.custom_pattern.clear();
                 self.dirty = true;

@@ -449,11 +449,8 @@ impl Config {
 
     fn validate_protection(&self) -> Result<(), String> {
         for pattern in &self.protection.critical_processes {
-            if pattern.trim().is_empty() {
-                return Err(
-                    "protection.critical_processes entries must be non-empty strings".to_string(),
-                );
-            }
+            validate_process_pattern(pattern)
+                .map_err(|e| format!("protection.critical_processes: {e}"))?;
         }
         for path in &self.protection.protected_cgroups {
             validate_cgroup_path("protection.protected_cgroups entry", path)?;
@@ -643,6 +640,31 @@ fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
 
 /// Validate an absolute cgroup path and reject `.`/`..`/empty segments so
 /// configuration cannot escape `/sys/fs/cgroup` through path traversal.
+/// Validate a protected-process matching pattern (comm/exe glob).
+///
+/// Rejects empty/overlong patterns, control characters, and patterns made only
+/// of wildcards or path separators (for example `*`, `?`, `/*`). Such patterns
+/// would match every process and silently disable the survival guard's ability
+/// to select any offender.
+pub fn validate_process_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err("protected process pattern must not be empty".to_string());
+    }
+    if pattern.chars().count() > 200 {
+        return Err("protected process pattern is too long (max 200 characters)".to_string());
+    }
+    if pattern.chars().any(|c| c.is_control()) {
+        return Err("protected process pattern must not contain control characters".to_string());
+    }
+    if !pattern.chars().any(|c| c.is_alphanumeric()) {
+        return Err(
+            "protected process pattern must contain at least one literal process-name character (wildcards or path separators alone are not allowed)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_cgroup_path(context: &str, path: &str) -> Result<(), String> {
     if !path.starts_with('/') {
         return Err(format!(
@@ -1151,6 +1173,26 @@ psi_low = 10.0
         )
         .unwrap_err();
         assert!(err.contains("psi_low"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_broad_or_malformed_protected_process_patterns() {
+        for bad in ["*", "?", "**", "/*", "*/", "?", "*.*", "foo\nbar"] {
+            let mut cfg = Config::default();
+            cfg.protection.critical_processes = vec![bad.to_string()];
+            assert!(
+                cfg.validate().is_err(),
+                "pattern `{bad}` should be rejected"
+            );
+        }
+        for ok in [
+            "kwin_*",
+            "/usr/bin/my-app",
+            "sshd-session",
+            "org_kde_powerdevil",
+        ] {
+            validate_process_pattern(ok).unwrap();
+        }
     }
 
     #[test]

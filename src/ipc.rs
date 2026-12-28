@@ -21,7 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,6 +38,10 @@ use crate::telemetry::{HistoryRecord, ProcessInfoStatus, RuntimeStatus, STATUS_S
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_HISTORY_RECORDS: usize = 20_000;
 const MAX_REQUEST_LINE_BYTES: u64 = 256 * 1024;
+/// Upper bound on concurrent IPC client connections. The socket is world
+/// readable for read-only queries; this prevents an unprivileged local user
+/// from exhausting daemon threads/file descriptors with idle connections.
+const MAX_IPC_CONNECTIONS: usize = 32;
 
 /// Pending GUI configuration change processed by the daemon main loop.
 pub struct ControlRequest {
@@ -445,6 +449,14 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug)]
 pub struct IpcServer {
     path: PathBuf,
@@ -467,6 +479,7 @@ impl IpcServer {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_path = path.to_path_buf();
+        let active_connections = Arc::new(AtomicUsize::new(0));
         let thread = thread::Builder::new()
             .name("vitalguard-rs-ipc".to_string())
             .spawn(move || {
@@ -474,10 +487,25 @@ impl IpcServer {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            if active_connections.fetch_add(1, Ordering::AcqRel)
+                                >= MAX_IPC_CONNECTIONS
+                            {
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                debug!("IPC connection limit reached; rejecting new client");
+                                drop(stream);
+                                continue;
+                            }
                             let state = state.clone();
-                            let _ = thread::Builder::new()
+                            let guard_count = Arc::clone(&active_connections);
+                            let spawned = thread::Builder::new()
                                 .name("vitalguard-rs-ipc-conn".to_string())
-                                .spawn(move || handle_connection(stream, state));
+                                .spawn(move || {
+                                    let _guard = ConnectionGuard(guard_count);
+                                    handle_connection(stream, state);
+                                });
+                            if spawned.is_err() {
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(50));

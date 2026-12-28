@@ -120,19 +120,7 @@ where
     let mut out = Vec::new();
     for raw in processes {
         let value = raw.trim();
-        if value.is_empty() {
-            return Err("protected process pattern must not be empty".to_string());
-        }
-        if value.chars().count() > MAX_PROCESS_PATTERN_LEN {
-            return Err(format!(
-                "protected process pattern is too long (max {MAX_PROCESS_PATTERN_LEN} characters)"
-            ));
-        }
-        if value.chars().any(|c| c.is_control()) {
-            return Err(
-                "protected process pattern must not contain control characters".to_string(),
-            );
-        }
+        crate::config::validate_process_pattern(value)?;
         if !out.iter().any(|existing| existing == value) {
             out.push(value.to_string());
         }
@@ -184,11 +172,35 @@ pub fn validate_survival(survival: &GuiSurvivalConfig) -> Result<(), String> {
     if let Some(v) = survival.reserve_cpus {
         non_negative("reserve_cpus", v)?;
     }
-    if survival.trigger_samples == Some(0) || survival.release_samples == Some(0) {
-        return Err("survival trigger_samples and release_samples must be >= 1".to_string());
+    if let Some(v) = survival.trigger_samples
+        && !(1..=1000).contains(&v)
+    {
+        return Err("survival.trigger_samples must be within 1..=1000".to_string());
     }
-    if survival.max_offenders == Some(0) {
-        return Err("survival.max_offenders must be >= 1".to_string());
+    if let Some(v) = survival.release_samples
+        && !(1..=10000).contains(&v)
+    {
+        return Err("survival.release_samples must be within 1..=10000".to_string());
+    }
+    if let Some(v) = survival.max_offenders
+        && !(1..=64).contains(&v)
+    {
+        return Err("survival.max_offenders must be within 1..=64".to_string());
+    }
+    if let Some(v) = survival.cooldown_secs
+        && v > 86400
+    {
+        return Err("survival.cooldown_secs must be <= 86400".to_string());
+    }
+    if let Some(v) = survival.rearm_secs
+        && v > 86400
+    {
+        return Err("survival.rearm_secs must be <= 86400".to_string());
+    }
+    if let Some(v) = survival.reserve_cpus
+        && v > 1024.0
+    {
+        return Err("survival.reserve_cpus is too large".to_string());
     }
     Ok(())
 }
@@ -273,6 +285,15 @@ mod tests {
         assert!(validate_processes(vec!["".to_string()]).is_err());
         assert!(validate_processes(vec!["a\nb".to_string()]).is_err());
         assert!(validate_processes(vec!["x".repeat(MAX_PROCESS_PATTERN_LEN + 1)]).is_err());
+        // Broad wildcard-only patterns would protect every process and disable offenders.
+        for bad in ["*", "?", "**", "/*", "*/", "?", "*.*", "??"] {
+            assert!(
+                validate_processes(vec![bad.to_string()]).is_err(),
+                "pattern `{bad}` must be rejected"
+            );
+        }
+        assert!(validate_processes(vec!["kwin_*".to_string()]).is_ok());
+        assert!(validate_processes(vec!["/usr/bin/my-app".to_string()]).is_ok());
     }
 
     #[test]

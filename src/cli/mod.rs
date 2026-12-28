@@ -647,6 +647,7 @@ fn cmd_daemon(
         dry_run,
         once,
         foreground,
+        config_files: loaded.paths.clone(),
     };
     match run_daemon(&loaded.cfg, &opts) {
         Ok(()) => ExitCode::SUCCESS,

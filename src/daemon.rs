@@ -1,6 +1,6 @@
 //! 守护进程主循环：定时采集、分类、保活状态机、cgroup 执行/回滚、信号优雅退出。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -12,17 +12,24 @@ use tracing::{debug, info, warn};
 use crate::collector::Collector;
 use crate::config::Config;
 use crate::core::classifier::Classifier;
-use crate::core::model::{DeviceRef, Snapshot, format_rate};
+use crate::core::model::{Classification, DeviceRef, Snapshot, format_rate};
 use crate::guard::survival::{
-    SurvivalActuator, SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
+    IoLimitSpec, OffenderSpec, ProtectedLimitSpec, ProtectionSpec, SurvivalActuator,
+    SurvivalPolicy, SurvivalState, SurvivalStep, online_cores,
+};
+use crate::telemetry::{
+    AppliedLimitStatus, CpuMaxStatus, DaemonStatus, DeviceStatus, HistoryRecord, IoLimitStatus,
+    OffenderStatus, ProtectedLimitStatus, ProtectionStatus, RuntimeStatus, STATUS_SCHEMA_VERSION,
+    SurvivalStatus, SystemStatus, TelemetryWriter, now_unix_ms,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 /// daemon 子命令的运行选项。
 pub struct DaemonOptions {
     pub dry_run: bool,
     pub once: bool,
     pub foreground: bool,
+    pub config_files: Vec<PathBuf>,
 }
 
 /// Daemon loop.
@@ -91,6 +98,23 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
         Some(actuator)
     };
 
+    let started_at_unix_ms = now_unix_ms();
+    let mut telemetry = if opts.dry_run {
+        None
+    } else {
+        let writer = TelemetryWriter::new(&cfg.general.state_dir, &cfg.general.history_dir);
+        if let Err(e) = writer.append_history(&HistoryRecord::event(
+            "daemon_started",
+            "idle",
+            Vec::new(),
+            Vec::new(),
+            None,
+        )) {
+            warn!(error = %e, path = %writer.history_path().display(), "failed to append telemetry history");
+        }
+        Some(writer)
+    };
+
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(sig, Arc::clone(&stop))
@@ -106,6 +130,7 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     );
 
     let mut next_tick = Instant::now();
+    let mut last_active_targets: Option<Vec<String>> = None;
     'outer: loop {
         let tick_start = Instant::now();
         let snapshot = match collector.collect(tick_start) {
@@ -144,6 +169,85 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
                     opts.dry_run,
                     &snapshot.devices,
                 );
+
+                if let Some(writer) = telemetry.as_mut() {
+                    let now_unix = now_unix_ms();
+                    let offender_paths: Vec<String> = step
+                        .offenders
+                        .iter()
+                        .map(|o| o.cgroup.as_str().to_string())
+                        .collect();
+                    if step.newly_engaged {
+                        let _ = writer.append_history(&HistoryRecord::event(
+                            "engaged",
+                            step.state.to_string(),
+                            step.reasons.clone(),
+                            offender_paths.clone(),
+                            None,
+                        ));
+                    } else if step.state == SurvivalState::Active
+                        && !step.released
+                        && last_active_targets
+                            .as_ref()
+                            .is_some_and(|previous| previous != &offender_paths)
+                    {
+                        let _ = writer.append_history(&HistoryRecord::event(
+                            "targets_changed",
+                            step.state.to_string(),
+                            step.reasons.clone(),
+                            offender_paths.clone(),
+                            None,
+                        ));
+                    }
+                    if step.released {
+                        let _ = writer.append_history(&HistoryRecord::event(
+                            "released",
+                            step.state.to_string(),
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                        ));
+                    }
+                    last_active_targets = if step.state == SurvivalState::Active {
+                        Some(offender_paths)
+                    } else {
+                        None
+                    };
+
+                    let status = build_runtime_status(
+                        &snapshot,
+                        &classification,
+                        cfg,
+                        &survival_policy,
+                        &step,
+                        survival_actuator.as_ref(),
+                        opts,
+                        started_at_unix_ms,
+                        tick_start,
+                        now_unix,
+                        writer,
+                    );
+                    if let Err(e) = writer.write_status(&status) {
+                        warn!(error = %e, path = %writer.status_path().display(), "failed to write runtime status");
+                    }
+                    if writer.sample_due(tick_start) {
+                        let sample = HistoryRecord::Sample {
+                            ts: now_unix,
+                            state: status.survival.state.clone(),
+                            cpu_psi_some_avg10: status.system.cpu_psi_some_avg10,
+                            memory_psi_some_avg10: status.system.memory_psi_some_avg10,
+                            io_psi_some_avg10: status.system.io_psi_some_avg10,
+                            mem_available_kb: status.system.mem_available_kb,
+                            mem_total_kb: status.system.mem_total_kb,
+                            protected_cgroups: status.protected_cgroups.len(),
+                            offenders: status.offenders.len(),
+                            applied_limits: status.applied_limits.len(),
+                        };
+                        if let Err(e) = writer.append_history(&sample) {
+                            warn!(error = %e, "failed to append telemetry sample");
+                        }
+                    }
+                }
             }
 
             if opts.once {
@@ -180,8 +284,181 @@ pub fn run_daemon(cfg: &Config, opts: &DaemonOptions) -> anyhow::Result<()> {
     if let Some(actuator) = survival_actuator.as_mut() {
         actuator.restore_all();
     }
+    if let Some(writer) = telemetry.as_ref() {
+        let _ = writer.append_history(&HistoryRecord::event(
+            "daemon_stopped",
+            "idle",
+            Vec::new(),
+            Vec::new(),
+            None,
+        ));
+        writer.remove_status();
+    }
     info!("vitalguard-rs daemon stopped");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_status(
+    snapshot: &Snapshot,
+    classification: &Classification,
+    cfg: &Config,
+    policy: &SurvivalPolicy,
+    step: &SurvivalStep,
+    actuator: Option<&SurvivalActuator>,
+    opts: &DaemonOptions,
+    started_at_unix_ms: u64,
+    now_instant: Instant,
+    now_unix_ms: u64,
+    writer: &TelemetryWriter,
+) -> RuntimeStatus {
+    let mem = snapshot.memory;
+    let system = SystemStatus {
+        mem_total_kb: mem.map(|m| m.total_kb).unwrap_or(0),
+        mem_available_kb: mem.map(|m| m.available_kb).unwrap_or(0),
+        mem_free_kb: mem.map(|m| m.free_kb).unwrap_or(0),
+        dirty_kb: mem.map(|m| m.dirty_kb).unwrap_or(0),
+        writeback_kb: mem.map(|m| m.writeback_kb).unwrap_or(0),
+        swap_total_kb: mem.map(|m| m.swap_total_kb).unwrap_or(0),
+        swap_free_kb: mem.map(|m| m.swap_free_kb).unwrap_or(0),
+        io_psi_some_avg10: snapshot.psi.some.avg10,
+        io_psi_full_avg10: snapshot.psi.full.avg10,
+        cpu_psi_some_avg10: snapshot.cpu_pressure.map(|p| p.some.avg10),
+        cpu_psi_full_avg10: snapshot.cpu_pressure.map(|p| p.full.avg10),
+        memory_psi_some_avg10: snapshot.memory_pressure.map(|p| p.some.avg10),
+        memory_psi_full_avg10: snapshot.memory_pressure.map(|p| p.full.avg10),
+        devices: snapshot
+            .devices
+            .iter()
+            .map(|d| DeviceStatus {
+                id: d.id.to_string(),
+                name: d.name.clone(),
+                mountpoints: d.mountpoints.clone(),
+                rotational: d.rotational,
+            })
+            .collect(),
+    };
+
+    let active_since_unix_ms = policy.active_since().map(|t| {
+        now_unix_ms.saturating_sub(now_instant.saturating_duration_since(t).as_millis() as u64)
+    });
+    let rearm_remaining_secs = policy
+        .last_release()
+        .map(|t| {
+            cfg.survival
+                .rearm_secs
+                .saturating_sub(now_instant.saturating_duration_since(t).as_secs())
+        })
+        .unwrap_or(0);
+
+    let protection = step
+        .protection
+        .iter()
+        .map(protection_status)
+        .collect::<Vec<_>>();
+    let protected_limits = step
+        .protected_limits
+        .iter()
+        .map(protected_limit_status)
+        .collect::<Vec<_>>();
+    let offenders = step
+        .offenders
+        .iter()
+        .map(offender_status)
+        .collect::<Vec<_>>();
+    let applied_limits = actuator
+        .map(|a| {
+            a.applied_limits()
+                .into_iter()
+                .map(|l| AppliedLimitStatus {
+                    cgroup: l.cgroup,
+                    file: l.file,
+                    current: l.current,
+                    original: l.original,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    RuntimeStatus {
+        schema_version: STATUS_SCHEMA_VERSION,
+        updated_at_unix_ms: now_unix_ms,
+        daemon: DaemonStatus {
+            pid: std::process::id(),
+            started_at_unix_ms,
+            dry_run: opts.dry_run,
+            interval_ms: writer_interval_ms(cfg),
+            state_dir: cfg.general.state_dir.display().to_string(),
+            history_path: writer.history_path().display().to_string(),
+            config_files: opts
+                .config_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+        },
+        system,
+        survival: SurvivalStatus {
+            state: policy.state().to_string(),
+            reasons: step.reasons.clone(),
+            active_since_unix_ms,
+            rearm_remaining_secs,
+            enabled: cfg.survival.enabled,
+        },
+        protected_cgroups: classification
+            .protected_cgroups
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect(),
+        protection,
+        protected_limits,
+        offenders,
+        applied_limits,
+    }
+}
+
+fn writer_interval_ms(cfg: &Config) -> u64 {
+    cfg.tick_interval().as_millis() as u64
+}
+
+fn io_limit_status(io: &IoLimitSpec) -> IoLimitStatus {
+    IoLimitStatus {
+        read_bps: io.read_bps,
+        write_bps: io.write_bps,
+        read_iops: io.read_iops,
+        write_iops: io.write_iops,
+    }
+}
+
+fn protection_status(p: &ProtectionSpec) -> ProtectionStatus {
+    ProtectionStatus {
+        cgroup: p.cgroup.as_str().to_string(),
+        cpu_weight: p.cpu_weight,
+        memory_low_bytes: p.memory_low_bytes,
+    }
+}
+
+fn protected_limit_status(p: &ProtectedLimitSpec) -> ProtectedLimitStatus {
+    ProtectedLimitStatus {
+        cgroup: p.cgroup.as_str().to_string(),
+        cpu_max: p.cpu_max.map(|(quota_usec, period_usec)| CpuMaxStatus {
+            quota_usec,
+            period_usec,
+        }),
+        memory_high_bytes: p.memory_high_bytes,
+        memory_max_bytes: p.memory_max_bytes,
+        io: p.io.as_ref().map(io_limit_status),
+    }
+}
+
+fn offender_status(o: &OffenderSpec) -> OffenderStatus {
+    OffenderStatus {
+        cgroup: o.cgroup.as_str().to_string(),
+        cpu_quota_usec: o.cpu_quota_usec,
+        cpu_period_usec: o.cpu_period_usec,
+        memory_high_bytes: o.memory_high_bytes,
+        memory_max_bytes: o.memory_max_bytes,
+        io: o.io.as_ref().map(io_limit_status),
+    }
 }
 
 /// 处理单次保活决策：记录触发/释放日志；Active 时调用执行器（dry-run 只打印计划）；空闲时重试未完成的还原。

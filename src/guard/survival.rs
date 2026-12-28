@@ -146,6 +146,16 @@ impl SurvivalPolicy {
         self.state
     }
 
+    /// When the current Active period began (None while Idle).
+    pub fn active_since(&self) -> Option<Instant> {
+        self.active_since
+    }
+
+    /// When the guard last released (used for rearm countdown display).
+    pub fn last_release(&self) -> Option<Instant> {
+        self.last_release
+    }
+
     /// 推进保活状态机并返回本次决策（纯逻辑，不触碰 cgroupfs）。
     ///
     /// * `Idle`：连续 `trigger_samples` 次压力成立且能选出 offender 时进入 Active；
@@ -607,8 +617,20 @@ struct JournalEntry {
     cgroup: String,
     file: String,
     original: String,
+    /// Last value successfully written by this daemon (for telemetry display).
+    #[serde(default)]
+    current: String,
     #[serde(default)]
     devices: Vec<String>,
+}
+
+/// Read-only view of one cgroup file currently modified by the actuator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedLimitInfo {
+    pub cgroup: String,
+    pub file: String,
+    pub current: String,
+    pub original: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1042,13 +1064,31 @@ impl SurvivalActuator {
                     cgroup: cgroup.to_string(),
                     file: file.to_string(),
                     original: original.clone(),
+                    current: String::new(),
                     devices: devices.to_vec(),
                 },
             );
             self.persist()?;
         }
         fs::write(&path, format!("{}\n", desired.trim()))?;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.current = desired.trim().to_string();
+        }
         Ok(())
+    }
+
+    /// Currently applied cgroup file changes (for GUI telemetry).
+    pub fn applied_limits(&self) -> Vec<AppliedLimitInfo> {
+        self.entries
+            .values()
+            .filter(|entry| !entry.current.is_empty())
+            .map(|entry| AppliedLimitInfo {
+                cgroup: entry.cgroup.clone(),
+                file: entry.file.clone(),
+                current: entry.current.clone(),
+                original: entry.original.clone(),
+            })
+            .collect()
     }
 
     /// Ensure `controller` is enabled in `subtree_control` along the ancestor
@@ -1904,6 +1944,8 @@ mod tests {
             cgroup: "/system.slice/job.service".to_string(),
             file: "io.max".to_string(),
             original: "8:1 rbps=1 wbps=2 riops=3 wiops=4\n".to_string(),
+            current: "8:1 rbps=1 wbps=2 riops=3 wiops=4\n254:0 rbps=50 wbps=20 riops=2 wiops=1"
+                .to_string(),
             devices: vec!["254:0".to_string(), "8:1".to_string()],
         };
         let restored = build_io_restore(&entry);
